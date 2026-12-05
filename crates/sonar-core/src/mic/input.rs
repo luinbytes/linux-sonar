@@ -1,4 +1,17 @@
-use anyhow::Result;
+use std::{
+    sync::Mutex,
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, Result, anyhow, ensure};
+
+use crate::pw::command;
+
+use super::{effects::MicConfig, service};
+
+const PACTL_TIMEOUT: Duration = Duration::from_secs(5);
+const REMAP_CACHE_TTL: Duration = Duration::from_secs(10);
+static REMAP_LAST_SEEN: Mutex<Option<Instant>> = Mutex::new(None);
 
 /// Legacy selector keys and source names (backend spec §4).
 pub const HYPERX_TARGET: &str = "alsa_input.usb-Kingston_HyperX_Quadcast_4110-00.analog-stereo";
@@ -18,23 +31,75 @@ pub fn target_for_key(key: &str) -> Option<&'static str> {
 
 /// Read the saved key and fall back to `hyperx_mono` if unset or unknown (backend spec §4).
 pub fn active_key() -> Result<&'static str> {
-    todo!()
+    Ok(configured_key(&MicConfig::load()?))
+}
+
+pub(super) fn configured_key(config: &MicConfig) -> &'static str {
+    INPUT_TARGETS
+        .iter()
+        .find_map(|&(key, _)| (key == config.state.mic_input).then_some(key))
+        .unwrap_or(DEFAULT_INPUT_KEY)
 }
 
 /// Resolve the saved key and ensure the remap source exists if required (backend spec §4).
 pub fn active_target() -> Result<&'static str> {
-    todo!()
+    resolve_target(active_key()?)
+}
+
+pub(super) fn resolve_target(key: &'static str) -> Result<&'static str> {
+    let target = target_for_key(key).with_context(|| format!("unknown mic input: {key}"))?;
+    if target == HYPERX_MONO_TARGET {
+        ensure_hyperx_mono_source()?;
+    }
+    Ok(target)
 }
 
 /// Make the left channel of the stereo QuadCast available as a mono Pulse source.
 /// Verify the module load rather than swallowing failure (backend spec §§4, 11).
 pub fn ensure_hyperx_mono_source() -> Result<()> {
-    todo!()
+    let mut last_seen = REMAP_LAST_SEEN
+        .lock()
+        .map_err(|_| anyhow!("HyperX mono source lock poisoned"))?;
+    // Expire the cache so unplugging the mic or restarting Pulse cannot stale it indefinitely.
+    if last_seen.is_some_and(|seen| seen.elapsed() < REMAP_CACHE_TTL) {
+        return Ok(());
+    }
+    let sources = command("pactl", &["list", "short", "sources"], PACTL_TIMEOUT)?;
+    if !sources.lines().any(|line| line.split_whitespace().nth(1) == Some(HYPERX_MONO_TARGET)) {
+        let module_index = command(
+            "pactl",
+            &[
+                "load-module",
+                "module-remap-source",
+                "master=alsa_input.usb-Kingston_HyperX_Quadcast_4110-00.analog-stereo",
+                "source_name=sonar_hyperx_mono",
+                "source_properties=device.description=HyperX QuadCast Mono",
+                "channels=1",
+                "channel_map=mono",
+                "master_channel_map=front-left",
+                "remix=no",
+            ],
+            PACTL_TIMEOUT,
+        ).context("load HyperX mono remap source")?;
+        module_index.trim().parse::<u32>().context("invalid HyperX mono module index")?;
+    }
+    *last_seen = Some(Instant::now());
+    Ok(())
 }
 
 /// Validate and persist the input key, regenerate the graph, then restart the mic service.
 /// Do not live-relink: a mono/stereo change can crash the instantiated stereo RNNoise
 /// plugin (backend spec §§8, 11). A restart error is reported as `failed to restart service: …`.
-pub fn set_mic_input(_key: &str) -> Result<()> {
-    todo!()
+pub fn set_mic_input(key: &str) -> Result<()> {
+    ensure!(target_for_key(key).is_some(), "usage: sonar-mixer --set-mic-input <hyperx|hyperx_mono|arctis>");
+    MicConfig::update(|config| {
+        config.state.mic_input = key.to_owned();
+        Ok(())
+    })?;
+    service::write_conf()?;
+
+    // pactl move-source-output reconfigures the channel count mid-stream and can
+    // SEGV in RnNoiseStereo::process(); restart to instantiate the right format.
+    // Sonar_Mic lingers in the graph so connected clients can survive the restart.
+    service::restart_service()
 }

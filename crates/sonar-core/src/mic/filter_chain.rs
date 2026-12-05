@@ -15,19 +15,41 @@ struct ConfFloat(f64);
 
 impl fmt::Display for ConfFloat {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let magnitude = self.0.abs();
-        // PipeWire accepts both forms, but the legacy template uses Python's repr,
-        // including `.0` and signed, two-digit exponents.
-        if magnitude == 0.0 || (1e-4..1e16).contains(&magnitude) {
-            return fmt::Debug::fmt(&self.0, f);
+        python_float(self.0, f)
+    }
+}
+
+fn python_float(value: f64, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    if value.is_nan() {
+        return f.write_str("nan");
+    }
+    if value.is_infinite() {
+        return f.write_str(if value.is_sign_negative() { "-inf" } else { "inf" });
+    }
+    let shortest = format!("{value:e}");
+    let (significand, exponent) = shortest.split_once('e').unwrap();
+    let exponent: i16 = exponent.parse().unwrap();
+    let precision = significand.split_once('.').map_or(0, |(_, digits)| digits.len());
+    // Use shortest precision, then round ties to even like Python.
+    if (-4..16).contains(&exponent) {
+        let places = (precision as i16 - exponent).max(0) as usize;
+        write!(f, "{value:.places$}")?;
+        if places == 0 {
+            f.write_str(".0")?;
         }
-        let scientific = format!("{:e}", self.0);
-        let Some((significand, exponent)) = scientific.split_once('e') else {
-            return f.write_str(&scientific);
-        };
-        let exponent: i16 = exponent.parse().map_err(|_| fmt::Error)?;
+        Ok(())
+    } else {
+        let rounded = format!("{value:.precision$e}");
+        let (significand, exponent) = rounded.split_once('e').unwrap();
+        let exponent: i16 = exponent.parse().unwrap();
         write!(f, "{significand}e{exponent:+03}")
     }
+}
+
+fn python_clamp(value: f64, lower: f64, upper: f64) -> ConfFloat {
+    // Python's max(lower, min(upper, value)) keeps the first operand on ties or NaN.
+    let value = if value < upper { value } else { upper };
+    ConfFloat(if value > lower { value } else { lower })
 }
 
 /// Render the legacy stereo PipeWire configuration without querying or modifying
@@ -96,12 +118,12 @@ fn build_graph(effects: &Effects) -> String {
         chain[count] = (name, ports);
         count += 1;
     };
-    let linear = |db: f64, min, max| ConfFloat(db_to_linear(db).clamp(min, max));
-    let time = |ms: f64| ConfFloat(ms.clamp(0.01, 2000.0));
-    let ratio = |value: f64| ConfFloat(value.clamp(1.0, 20.0));
+    let linear = |db: f64, min, max| python_clamp(db_to_linear(db), min, max);
+    let time = |ms: f64| python_clamp(ms, 0.01, 2000.0);
+    let ratio = |value: f64| python_clamp(value, 1.0, 20.0);
     if effects.rnnoise.enabled {
         append("rnnoise", RNNOISE);
-        let threshold = ConfFloat(effects.rnnoise.threshold.clamp(0.0, 100.0));
+        let threshold = python_clamp(effects.rnnoise.threshold, 0.0, 100.0);
         writeln!(graph, r#"        {{ type=ladspa name=rnnoise plugin="librnnoise_ladspa" label=noise_suppressor_stereo control = {{ "VAD Threshold (%)" = {threshold} }} }}"#).unwrap();
     }
     if effects.gate.enabled {
@@ -116,7 +138,7 @@ fn build_graph(effects: &Effects) -> String {
         graph.push_str(r#"        { type=lv2 name=eq plugin="http://calf.sourceforge.net/plugins/Equalizer8Band" control = {"#);
         for band in &effects.eq.bands {
             let kind = band.kind.name();
-            let freq = ConfFloat(band.freq.clamp(10.0, 20000.0));
+            let freq = python_clamp(band.freq, 10.0, 20000.0);
             let level = linear(band.gain_db, 0.015625, 64.0);
             write!(graph, " {kind}_active=1 {kind}_freq={freq} {kind}_level={level}").unwrap();
         }
@@ -162,7 +184,7 @@ fn build_graph(effects: &Effects) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mic::{input::HYPERX_MONO_TARGET, presets::builtin};
+    use crate::mic::{effects::Document, input::HYPERX_MONO_TARGET, presets::builtin};
 
     #[test]
     fn bypass_is_stereo_without_a_link_block() {
@@ -185,5 +207,203 @@ mod tests {
         effects.rnnoise.threshold = 1e-5;
         let conf = build_conf(&effects, HYPERX_MONO_TARGET);
         assert!(conf.contains("\"VAD Threshold (%)\" = 1e-05"));
+    }
+
+    #[test]
+    fn renders_live_python_configuration_byte_for_byte() {
+        let json = r#"{
+  "rnnoise": {
+    "enabled": true,
+    "threshold": 15.806451612903224
+  },
+  "gate": {
+    "enabled": true,
+    "threshold_db": -50.0,
+    "attack": 5.0,
+    "release": 150.0,
+    "ratio": 4.0
+  },
+  "eq": {
+    "enabled": true,
+    "bands": [
+      {
+        "type": "ls",
+        "freq": 100.0,
+        "gain_db": -4.0
+      },
+      {
+        "type": "p1",
+        "freq": 250.0,
+        "gain_db": -3.0
+      },
+      {
+        "type": "p2",
+        "freq": 1000.0,
+        "gain_db": 1.0
+      },
+      {
+        "type": "p3",
+        "freq": 3000.0,
+        "gain_db": 3.0
+      },
+      {
+        "type": "p4",
+        "freq": 8000.0,
+        "gain_db": 2.0
+      },
+      {
+        "type": "hs",
+        "freq": 12000.0,
+        "gain_db": 1.0
+      }
+    ]
+  },
+  "compressor": {
+    "enabled": false,
+    "threshold_db": -20.0,
+    "ratio": 3.0,
+    "attack": 15.0,
+    "release": 200.0,
+    "makeup_db": 9.0
+  },
+  "limiter": {
+    "enabled": true,
+    "ceiling_db": -1.0
+  },
+  "_custom_presets": {
+    "Main": {
+      "rnnoise": {
+        "enabled": true,
+        "threshold": 25.322580645161292
+      },
+      "gate": {
+        "enabled": true,
+        "threshold_db": -45.0,
+        "attack": 2.0,
+        "release": 120.0,
+        "ratio": 6.0
+      },
+      "eq": {
+        "enabled": true,
+        "bands": [
+          {
+            "type": "ls",
+            "freq": 100.0,
+            "gain_db": -6.0
+          },
+          {
+            "type": "p1",
+            "freq": 250.0,
+            "gain_db": -2.0
+          },
+          {
+            "type": "p2",
+            "freq": 1000.0,
+            "gain_db": 2.0
+          },
+          {
+            "type": "p3",
+            "freq": 3000.0,
+            "gain_db": 4.0
+          },
+          {
+            "type": "p4",
+            "freq": 8000.0,
+            "gain_db": 3.0
+          },
+          {
+            "type": "hs",
+            "freq": 12000.0,
+            "gain_db": 2.0
+          }
+        ]
+      },
+      "compressor": {
+        "enabled": true,
+        "threshold_db": -24.0,
+        "ratio": 5.0,
+        "attack": 10.0,
+        "release": 150.0,
+        "makeup_db": 10.0
+      },
+      "limiter": {
+        "enabled": true,
+        "ceiling_db": -1.0
+      }
+    }
+  },
+  "_state": {
+    "active_preset": "Clarity",
+    "live_enabled": false,
+    "mic_input": "hyperx"
+  }
+}"#;
+        let expected = r#"# Generated by sonar-mixer — do not edit by hand.
+# Source of truth: ~/.config/sonar-mixer/mic-effects.json
+# Active input: hyperx (alsa_input.usb-Kingston_HyperX_Quadcast_4110-00.analog-stereo)
+context.properties = {
+  core.daemon = false
+  core.name   = pipewire-sonar-mic
+}
+context.spa-libs = {
+  audio.convert.* = audioconvert/libspa-audioconvert
+  support.*       = support/libspa-support
+}
+context.modules = [
+  { name = libpipewire-module-rt
+    args = { nice.level = -11 rt.prio = 88 }
+    flags = [ ifexists nofail ] }
+  { name = libpipewire-module-protocol-native }
+  { name = libpipewire-module-client-node }
+  { name = libpipewire-module-adapter }
+  { name = libpipewire-module-metadata }
+  { name = libpipewire-module-filter-chain
+    flags = [ nofail ]
+    args = {
+      node.description = "Sonar Mic (Processed)"
+      media.name       = "Sonar Mic"
+      filter.graph = {
+        nodes = [
+        { type=ladspa name=rnnoise plugin="librnnoise_ladspa" label=noise_suppressor_stereo control = { "VAD Threshold (%)" = 15.806451612903224 } }
+        { type=lv2 name=gate plugin="http://calf.sourceforge.net/plugins/Gate" control = { threshold=0.0031622776601683794 ratio=4.0 attack=5.0 release=150.0 } }
+        { type=lv2 name=eq plugin="http://calf.sourceforge.net/plugins/Equalizer8Band" control = { ls_active=1 ls_freq=100.0 ls_level=0.6309573444801932 p1_active=1 p1_freq=250.0 p1_level=0.7079457843841379 p2_active=1 p2_freq=1000.0 p2_level=1.1220184543019633 p3_active=1 p3_freq=3000.0 p3_level=1.4125375446227544 p4_active=1 p4_freq=8000.0 p4_level=1.2589254117941673 hs_active=1 hs_freq=12000.0 hs_level=1.1220184543019633 } }
+        { type=lv2 name=limit plugin="http://calf.sourceforge.net/plugins/Limiter" control = { limit=0.8912509381337456 attack=1.0 release=50.0 auto_level=0 asc=0 oversampling=1 } }
+        ]
+        links = [
+          { output = "rnnoise:Output (L)" input = "gate:in_l" }
+          { output = "rnnoise:Output (R)" input = "gate:in_r" }
+          { output = "gate:out_l" input = "eq:in_l" }
+          { output = "gate:out_r" input = "eq:in_r" }
+          { output = "eq:out_l" input = "limit:in_l" }
+          { output = "eq:out_r" input = "limit:in_r" }
+        ]
+        inputs  = [ "rnnoise:Input (L)" "rnnoise:Input (R)" ]
+        outputs = [ "limit:out_l" "limit:out_r" ]
+      }
+      audio.channels = 2
+      audio.position = [ FL FR ]
+      capture.props = {
+        node.name      = "Sonar_Mic_in"
+        node.passive   = true
+        target.object  = "alsa_input.usb-Kingston_HyperX_Quadcast_4110-00.analog-stereo"
+        audio.channels = 2
+        audio.position = [ FL FR ]
+      }
+      playback.props = {
+        node.name     = "Sonar_Mic"
+        node.description = "Sonar Mic (Processed)"
+        media.class   = Audio/Source
+        audio.channels = 2
+        audio.position = [ FL FR ]
+        object.linger = true
+      }
+    }
+  }
+]
+"#;
+        let doc: Document = serde_json::from_str(json).unwrap();
+        let input = doc.state_value("mic_input").and_then(serde_json::Value::as_str).unwrap();
+        let (_, target) = INPUT_TARGETS.into_iter().find(|(key, _)| *key == input).unwrap();
+        assert_eq!(build_conf(&doc.effective(true).unwrap(), target), expected);
     }
 }
