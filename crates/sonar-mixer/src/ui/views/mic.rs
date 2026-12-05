@@ -4,7 +4,7 @@ use std::{cell::Cell, rc::Rc, time::{Duration, Instant}};
 
 use gpui_kit::{base::Popover, component::input::{Input, InputEvent, InputState},
     prelude::FluentBuilder as _, *};
-use sonar_core::mic::{Effects, effects::{Eq, EqBandKind}, input, presets};
+use sonar_core::mic::{Effects, autotune::WARMUP_SAMPLES, effects::{Eq, EqBandKind}, input, presets};
 
 use crate::ui::{
     SavePreset,
@@ -381,7 +381,10 @@ impl MicView {
         let enabled = state.live_enabled();
         let running = state.live_running();
         let daemon = state.daemon_running;
-        let warming = status.filter(|s| s.warming_up == Some(true));
+        let warming = status.filter(|s| s.warming_up == Some(true)).map(|s| {
+            let total = s.warmup_total.unwrap_or(WARMUP_SAMPLES).min(WARMUP_SAMPLES);
+            (s.warmup_count.unwrap_or(0).min(total), total)
+        });
         let error = status.and_then(|s| s.error.as_deref());
         let (label, color): (String, Hsla) = if !daemon {
             ("Daemon stopped. Auto-tune needs the sonar-daemon service.".into(), t.warn)
@@ -389,8 +392,8 @@ impl MicView {
             ("Off".into(), t.text.disabled)
         } else if let Some(error) = error {
             (if error.eq_ignore_ascii_case("mic unavailable") { "Mic unavailable. Retrying.".into() } else { error.into() }, t.error)
-        } else if let Some(warming) = warming {
-            (format!("Warming up, {} of {}", warming.warmup_count.unwrap_or(0), warming.warmup_total.unwrap_or(3)), t.live)
+        } else if let Some((count, total)) = warming {
+            (format!("Warming up, {count} of {total}"), t.live)
         } else if running {
             ("Running".into(), t.live)
         } else {
@@ -407,8 +410,7 @@ impl MicView {
         });
         let live_change = self.live_action.as_ref().filter(|(_, since)| since.elapsed() < Duration::from_secs(60));
         let holding = status.and_then(|status| status.cooldown_remain).filter(|&seconds| running && seconds > 0);
-        let warming = warming.filter(|_| enabled && daemon && error.is_none())
-            .map(|s| (s.warmup_count.unwrap_or(0), s.warmup_total.unwrap_or(3)));
+        let warming = warming.filter(|_| enabled && daemon && error.is_none());
         let start = (!daemon).then(|| state_button(&self.state, "mic-start-daemon", "Start daemon",
             ButtonKind::Secondary, AppState::start_daemon).element(window, cx));
         div().flex().flex_col().gap(t.space.sm)

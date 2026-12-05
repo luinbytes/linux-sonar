@@ -16,7 +16,7 @@ pub struct MicConfig {
     #[serde(rename = "_state")]
     pub state: MicState,
     #[serde(rename = "_custom_presets")]
-    pub custom_presets: BTreeMap<String, Effects>,
+    pub custom_presets: BTreeMap<String, Value>,
     #[serde(flatten)]
     pub effects: Effects,
 }
@@ -207,9 +207,6 @@ impl MicConfig {
     /// Atomically publish the complete document (backend spec §§4, 11).
     pub fn save(&self) -> Result<()> {
         self.effects.check_finite()?;
-        for effects in self.custom_presets.values() {
-            effects.check_finite()?;
-        }
         let path = paths::mic_effects()?;
         let _lock = lock(&path)?;
         publish(&path, self)
@@ -247,16 +244,26 @@ impl MicConfig {
                 let presets = doc.presets.get_or_insert();
                 presets.retain(|(name, _)| !before.custom_presets.contains_key(name)
                     || after.custom_presets.contains_key(name));
-                for (name, effects) in after.custom_presets {
-                    if before.custom_presets.get(&name) != Some(&effects) {
-                        effects.check_finite()?;
-                        set_entry(presets, name, serde_json::to_value(effects)?);
+                for (name, value) in after.custom_presets {
+                    if before.custom_presets.get(&name) != Some(&value) {
+                        set_entry(presets, name, value);
                     }
                 }
                 changed = true;
             }
             Ok((result, changed))
         })
+    }
+
+    /// Parse a custom preset only when requested, without modifying the saved document.
+    pub fn custom_preset(&self, name: &str) -> Result<Option<Effects>> {
+        self.custom_presets.get(name).map(|value| {
+            let parse = || {
+                let fields = value.as_object().context("expected an effects object")?;
+                Effects::from_fields(fields, true)
+            };
+            parse().with_context(|| format!("invalid custom microphone preset {name:?}"))
+        }).transpose()
     }
 
     fn from_document(doc: &Document) -> Result<Self> {
@@ -270,14 +277,7 @@ impl MicConfig {
             })
             .transpose()?
             .unwrap_or_default();
-        let custom_presets = doc.presets.entries().iter()
-            .filter_map(|(name, value)| value.as_object().map(|map| (name, map)))
-            .map(|(name, map)| {
-                let effects = Effects::from_fields(map, false, true)
-                    .with_context(|| format!("invalid microphone preset {name:?}"))?;
-                Ok((name.clone(), effects))
-            })
-            .collect::<Result<_>>()?;
+        let custom_presets = doc.presets.entries().iter().cloned().collect();
         Ok(Self { state, custom_presets, effects: doc.effective(true)? })
     }
 }
@@ -383,7 +383,7 @@ impl Document {
     }
 
     pub(super) fn effective(&self, keep_extras: bool) -> Result<Effects> {
-        Effects::from_fields(&self.fields, true, keep_extras)
+        Effects::from_fields(&self.fields, keep_extras)
     }
 
     pub(super) fn store_effects(&mut self, effects: &Effects) -> Result<()> {
@@ -469,7 +469,7 @@ fn keep_unknown(old: &Map<String, Value>, new: &mut Map<String, Value>, known: &
 }
 
 impl Effects {
-    fn from_fields(fields: &Map<String, Value>, legacy_eq: bool, keep_extras: bool) -> Result<Self> {
+    fn from_fields(fields: &Map<String, Value>, keep_extras: bool) -> Result<Self> {
         let mut effects = Self::default();
         for (section, known) in SECTIONS {
             let Some(saved) = fields.get(section).and_then(Value::as_object) else { continue };
@@ -496,26 +496,24 @@ impl Effects {
                 "limiter" => effects.limiter = serde_json::from_value(data)?,
                 "eq" => {
                     effects.eq = serde_json::from_value(data)?;
-                    if let Some(bands) = saved.get("bands").and_then(Value::as_array)
-                        && bands.len() == effects.eq.bands.len()
-                    {
+                    if let Some(bands) = saved.get("bands").and_then(Value::as_array) {
                         for (band, saved) in effects.eq.bands.iter_mut().zip(bands) {
                             let Some(saved) = saved.as_object() else { continue };
                             if let Some(gain) = saved.get("gain_db").and_then(finite_number) {
                                 band.gain_db = gain.as_f64().unwrap();
                             }
-                            // The live effects migration only imports gains, by factory band index.
-                            if !legacy_eq {
-                                if let Some(kind) = saved.get("type").and_then(Value::as_str)
-                                    && let Some(kind) = [EqBandKind::Ls, EqBandKind::P1, EqBandKind::P2,
-                                        EqBandKind::P3, EqBandKind::P4, EqBandKind::Hs]
-                                        .into_iter().find(|candidate| candidate.name() == kind)
-                                {
-                                    band.kind = kind;
-                                }
-                                if let Some(freq) = saved.get("freq").and_then(finite_number) {
-                                    band.freq = freq.as_f64().unwrap();
-                                }
+                            if let Some(kind) = saved.get("type").and_then(Value::as_str)
+                                && let Some(kind) = [EqBandKind::Ls, EqBandKind::P1, EqBandKind::P2,
+                                    EqBandKind::P3, EqBandKind::P4, EqBandKind::Hs]
+                                    .into_iter().find(|candidate| candidate.name() == kind)
+                            {
+                                band.kind = kind;
+                            }
+                            if let Some(freq) = saved.get("freq").filter(|value| !value.is_boolean())
+                                .and_then(finite_number).and_then(|number| number.as_f64())
+                                .filter(|freq| *freq > 0.0)
+                            {
+                                band.freq = freq;
                             }
                             if keep_extras {
                                 band.extra.extend(saved.iter()
@@ -668,20 +666,53 @@ mod tests {
     use super::*;
 
     #[test]
-    fn merges_only_valid_gains_into_factory_bands() {
+    fn loads_valid_eq_fields_and_defaults_invalid_or_missing_ones() {
         let doc: Document = serde_json::from_str(r#"{
             "rnnoise": 0,
             "eq": {"enabled": "false", "bands": [
                 {"freq": 900, "type": "hs", "gain_db": " 2.5 "},
-                {"gain_db": false}, null, {"gain_db": []}, {}, {"gain_db": -3}
+                {"freq": -5, "type": "unknown", "gain_db": false},
+                null, {"gain_db": []}, {}, {"gain_db": -3}
             ]}
         }"#).unwrap();
         let effects = doc.effective(false).unwrap();
         assert!(effects.rnnoise.enabled);
         assert!(effects.eq.enabled);
-        assert_eq!(effects.eq.bands[0].kind, EqBandKind::Ls);
-        assert_eq!(effects.eq.bands[0].freq, 100.0);
+        assert_eq!(effects.eq.bands[0].kind, EqBandKind::Hs);
+        assert_eq!(effects.eq.bands[0].freq, 900.0);
+        assert_eq!(effects.eq.bands[1].kind, EqBandKind::P1);
+        assert_eq!(effects.eq.bands[1].freq, 250.0);
         assert_eq!(effects.eq.bands.map(|band| band.gain_db), [2.5, 0.0, 0.0, 0.0, 0.0, -3.0]);
+    }
+
+    #[test]
+    fn preserves_invalid_unused_custom_presets_and_rejects_them_on_selection() {
+        let presets = serde_json::json!({
+            "Broken": {"gate": {"threshold_db": "invalid"}, "extension": [1, null]},
+            "Not an object": null,
+            "Valid": {"gate": {"threshold_db": "-32"}}
+        });
+        let doc: Document = serde_json::from_value(serde_json::json!({
+            "_custom_presets": presets,
+            "gate": {"threshold_db": -45}
+        })).unwrap();
+        let config = MicConfig::from_document(&doc).unwrap();
+        assert_eq!(config.effects.gate.threshold_db, -45.0);
+        assert_eq!(serde_json::to_value(&config).unwrap()["_custom_presets"], presets);
+        assert!(config.custom_preset("Broken").is_err());
+        assert!(config.custom_preset("Not an object").is_err());
+        assert_eq!(config.custom_preset("Valid").unwrap().unwrap().gate.threshold_db, -32.0);
+    }
+
+    #[test]
+    fn warmth_round_trips_authored_eq_frequencies() {
+        let mut doc = Document::default();
+        let warmth = super::super::presets::builtin("Warmth").unwrap();
+        doc.store_effects(&warmth).unwrap();
+        let bytes = serde_json::to_vec(&doc).unwrap();
+        let loaded = MicConfig::from_document(&serde_json::from_slice(&bytes).unwrap()).unwrap();
+        assert_eq!(loaded.effects.eq.bands.map(|band| band.freq),
+            [120.0, 250.0, 800.0, 3000.0, 6000.0, 12000.0]);
     }
 
     #[test]

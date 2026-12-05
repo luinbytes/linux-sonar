@@ -22,8 +22,28 @@ fi
 
 cd "$REPO_DIR"
 say "Building sonar-mixer"
-cargo build --release --locked -p sonar-mixer "${build_flags[@]}"
-target_dir="${CARGO_TARGET_DIR:-$REPO_DIR/target}"
+build_messages="$(cargo build --release --locked -p sonar-mixer \
+    --message-format=json-render-diagnostics "${build_flags[@]}")"
+if command -v jq >/dev/null; then
+    executable="$(jq -r '
+        select(.reason == "compiler-artifact"
+            and .target.name == "sonar-mixer"
+            and .target.kind == ["bin"])
+        | .executable // empty
+    ' <<<"$build_messages" | tail -n 1)"
+else
+    # shortcut: handles Cargo's compact JSON and plain paths; use jq for JSON-escaped paths.
+    executable="$(grep -F '"reason":"compiler-artifact"' <<<"$build_messages" \
+        | grep -F '"kind":["bin"]' \
+        | grep -F '"name":"sonar-mixer"' \
+        | sed -n 's/.*"executable":"\([^"\\]*\)".*/\1/p' \
+        | tail -n 1 || true)"
+fi
+unset build_messages
+if [[ -z "$executable" || ! -x "$executable" ]]; then
+    warn "Cargo did not report a usable sonar-mixer executable. Install jq if the build path needs JSON decoding."
+    exit 1
+fi
 
 audio_config_changed=false
 install_audio_config() {
@@ -36,7 +56,7 @@ install_audio_config() {
 # ── 1. Main binary ──────────────────────────────────────────────────────
 say "Installing sonar-mixer to ~/.local/bin/"
 mkdir -p "$HOME/.local/bin"
-install -m 755 "$target_dir/release/sonar-mixer" "$HOME/.local/bin/sonar-mixer"
+install -m 755 "$executable" "$HOME/.local/bin/sonar-mixer"
 
 # Keystroke cues played when the mic input switches (CC0, see CREDITS).
 say "Installing mic switch sounds to ~/.local/share/sonar-mixer/sounds/"

@@ -1,5 +1,4 @@
 use std::{
-    sync::mpsc::Receiver,
     thread,
     time::{Duration, Instant},
 };
@@ -9,7 +8,7 @@ use anyhow::{Context, Result};
 use crate::{
     paths,
     pw::command,
-    watch::{self, GraphEvent},
+    watch::{self, Subscription},
 };
 
 use super::{SONAR_MIC, effects::MicConfig, filter_chain::build_conf, input};
@@ -23,15 +22,22 @@ const MUTE_TIMEOUT: Duration = Duration::from_millis(500);
 /// The user unit that invokes `sonar-mixer --write-mic-config` before starting PipeWire.
 pub const SERVICE_NAME: &str = "sonar-mic-filterchain.service";
 
-/// Resolve the current input, render the graph, and atomically publish the configuration
-/// consumed by the service. Return failures instead of hiding them (backend spec §§4, 11).
+/// Render from the saved input even when its device is absent. Prepare the remap
+/// separately so a missing HyperX never prevents publishing the configuration.
 pub fn write_conf() -> Result<()> {
     let config = MicConfig::load()?;
-    let target = input::resolve_target(input::configured_key(&config))?;
+    let target = input::target_for_key(input::configured_key(&config))
+        .expect("configured key has a target");
     let conf = build_conf(&config.effects, target);
     let path = paths::mic_filter_chain()?;
     paths::atomic_write(&path, conf.as_bytes())
-        .with_context(|| format!("write {}", path.display()))
+        .with_context(|| format!("write {}", path.display()))?;
+    if target == input::HYPERX_MONO_TARGET
+        && let Err(error) = input::ensure_hyperx_mono_source()
+    {
+        eprintln!("[sonar] preparing HyperX mono source: {error:#}");
+    }
+    Ok(())
 }
 
 /// Reset the unit's failed state and restart it, checking the systemctl results
@@ -70,7 +76,7 @@ pub fn silent_restart() -> Result<()> {
             }
         }
         restart_service()?;
-        fade.mute_on_appearance(events)?;
+        fade.mute_on_appearance(events.as_ref().ok())?;
         thread::sleep(Duration::from_millis(80));
         if fade.ramp((1..=8).map(|n| original * n / 8), 0, FADE_UP_STEP)?.is_some() {
             fade.last_write = None;
@@ -124,7 +130,7 @@ impl Fade {
         Ok(None)
     }
 
-    fn mute_on_appearance(&mut self, events: Result<Receiver<GraphEvent>>) -> Result<()> {
+    fn mute_on_appearance(&mut self, subscription: Option<&Subscription>) -> Result<()> {
         let deadline = Instant::now() + APPEARANCE_TIMEOUT;
         thread::sleep(Duration::from_millis(20));
         // A timed-out mute may have taken effect; retain recovery ownership of 0%.
@@ -132,7 +138,7 @@ impl Fade {
         let mut mute = set_source_volume(0, MUTE_TIMEOUT);
         while mute.is_err() {
             let wait = deadline.saturating_duration_since(Instant::now());
-            if wait.is_zero() || !events.as_ref().is_ok_and(|rx| rx.recv_timeout(wait).is_ok()) {
+            if wait.is_zero() || !subscription.is_some_and(|sub| sub.events.recv_timeout(wait).is_ok()) {
                 break;
             }
             let timeout = deadline.saturating_duration_since(Instant::now()).min(MUTE_TIMEOUT);

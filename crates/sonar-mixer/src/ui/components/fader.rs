@@ -1,7 +1,6 @@
 use std::{cell::Cell, rc::Rc};
-use gpui_kit as gpui;
 use gpui_kit::{component::input::{Input, InputEvent, InputState}, prelude::FluentBuilder as _, *};
-use super::{Activate, Change, Meter, Tooltip, paint_ring, rect};
+use super::{Activate, Change, Tooltip, paint_ring, rect};
 use crate::ui::theme::{Tokens, Type, alpha, over};
 
 #[derive(Clone, Copy, Debug)]
@@ -115,7 +114,7 @@ fn keyboard_value(event: &KeyDownEvent, value: f32, range: SliderRange, volume: 
 #[derive(IntoElement)]
 pub struct Fader {
     id: ElementId, name: SharedString, value: f32, color: Hsla,
-    base: Option<f32>, meter: Option<(f32, bool)>,
+    base: Option<f32>,
     disabled: bool, muted: bool, unavailable: bool, failed: bool,
     focus: Option<FocusHandle>, tooltip: Option<SharedString>,
     change: Option<Change<f32>>, on_mute: Option<Activate>, on_edit: Option<Activate>,
@@ -124,12 +123,11 @@ pub struct Fader {
 impl Fader {
     /// Volume and base use PipeWire's linear 0–1.5 units.
     pub fn new(id: impl Into<ElementId>, name: impl Into<SharedString>, value: f32, color: Hsla) -> Self {
-        Self { id: id.into(), name: name.into(), value, color, base: None, meter: None, disabled: false,
+        Self { id: id.into(), name: name.into(), value, color, base: None, disabled: false,
             muted: false, unavailable: false, failed: false, focus: None, tooltip: None, change: None,
             on_mute: None, on_edit: None }
     }
     pub fn base(mut self, value: f32) -> Self { self.base = Some(value); self }
-    pub fn meter(mut self, level: f32, clipping: bool) -> Self { self.meter = Some((level, clipping)); self }
     pub fn disabled(mut self, disabled: bool) -> Self { self.disabled = disabled; self }
     pub fn muted(mut self, muted: bool) -> Self { self.muted = muted; self }
     pub fn unavailable(mut self, unavailable: bool) -> Self { self.unavailable = unavailable; self }
@@ -143,7 +141,7 @@ impl Fader {
 
 impl RenderOnce for Fader {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let Self { id, name, value, color, base, meter, disabled, muted, unavailable, failed,
+        let Self { id, name, value, color, base, disabled, muted, unavailable, failed,
             focus, tooltip, change, on_mute, on_edit } = self;
         let focus = focus_for(window, cx, &id, focus);
         let pointer = window.use_keyed_state((id.clone(), "fader-pointer"), cx, |_, _| Rc::new(Pointer::default())).read(cx).clone();
@@ -185,16 +183,13 @@ impl RenderOnce for Fader {
                 let h = px(if hot || drag { 6. } else { 4. });
                 rect(window, point(x - px(10.), y(value) - h * 0.5), size(px(20.), h), t.radius.thumb, thumb);
                 if focused { paint_ring(window, b, t.radius.well, px(4.), t.focus); }
-            }).mx(px(4.)).w(px(96.)).h_full())
-            .when_some(meter.filter(|_| !unavailable), |el, (level, clip)| el.child(div().absolute()
-                .top(px(12.)).bottom(px(12.)).left(px(66.))
-                .child(Meter::new((id.clone(), "meter"), level, if muted { t.text.disabled } else { color }).clipping(clip))));
+            }).mx(px(4.)).w(px(96.)).h_full());
         el = slider_pointer(el, pointer, Axis::Vertical, VOLUME, &focus, change.clone());
         if let Some(call) = change {
             let scroll = call.clone();
             let increase = call.clone();
             let decrease = call.clone();
-            el = el.on_scroll_wheel(move |event, window, cx| {
+            el = el.on_scroll(move |event, window, cx| {
                 let notches = match event.delta { ScrollDelta::Lines(p) => p.y, ScrollDelta::Pixels(p) => f32::from(p.y) / 40. };
                 if notches != 0. {
                     let step = if event.modifiers.shift { 0.01 } else { 0.02 };
@@ -218,23 +213,20 @@ impl RenderOnce for Fader {
 #[derive(IntoElement)]
 pub struct ParameterSlider {
     id: ElementId, label: SharedString, value: f32, range: SliderRange, unit: SharedString, precision: usize,
-    disabled: bool, automatic: bool, label_width: Pixels, value_width: Pixels,
-    focus: Option<FocusHandle>, tooltip: Option<SharedString>, change: Option<Change<f32>>,
+    label_width: Pixels, value_width: Pixels,
+    tooltip: Option<SharedString>, change: Option<Change<f32>>,
     format: Option<Rc<dyn Fn(f32) -> String>>,
 }
 
 impl ParameterSlider {
     pub fn new(id: impl Into<ElementId>, label: impl Into<SharedString>, value: f32, range: SliderRange) -> Self {
         Self { id: id.into(), label: label.into(), value, range, unit: "".into(), precision: 0,
-            disabled: false, automatic: false, label_width: px(84.), value_width: px(64.),
-            focus: None, tooltip: None, change: None, format: None }
+            label_width: px(84.), value_width: px(64.),
+            tooltip: None, change: None, format: None }
     }
     pub fn unit(mut self, unit: impl Into<SharedString>, precision: usize) -> Self { self.unit = unit.into(); self.precision = precision; self }
     pub fn format(mut self, format: impl Fn(f32) -> String + 'static) -> Self { self.format = Some(Rc::new(format)); self }
     pub fn widths(mut self, label: Pixels, value: Pixels) -> Self { self.label_width = label; self.value_width = value; self }
-    pub fn disabled(mut self, disabled: bool) -> Self { self.disabled = disabled; self }
-    pub fn automatic(mut self, automatic: bool) -> Self { self.automatic = automatic; self }
-    pub fn focus(mut self, focus: &FocusHandle) -> Self { self.focus = Some(focus.clone()); self }
     pub fn tooltip(mut self, text: impl Into<SharedString>) -> Self { self.tooltip = Some(text.into()); self }
     pub fn on_change(mut self, change: impl Fn(f32, &mut Window, &mut App) + 'static) -> Self { self.change = Some(Rc::new(change)); self }
 }
@@ -293,16 +285,15 @@ impl Editor {
 
 impl RenderOnce for ParameterSlider {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let Self { id, label, value, range, unit, precision, disabled, automatic, label_width, value_width,
-            focus, tooltip, change, format } = self;
-        let focus = focus_for(window, cx, &id, focus);
+        let Self { id, label, value, range, unit, precision, label_width, value_width,
+            tooltip, change, format } = self;
+        let focus = focus_for(window, cx, &id, None);
         let pointer = window.use_keyed_state((id.clone(), "parameter-pointer"), cx, |_, _| Rc::new(Pointer::default())).read(cx).clone();
         let editor = window.use_keyed_state((id.clone(), "inline-parameter"), cx, Editor::new);
         let t = Tokens::get(cx).clone();
         let theme = t.clone();
         let focused = focus.is_focused(window);
         let displayed = format.as_ref().map_or_else(|| with_unit(value, precision, unit.as_ref()), |format| format(value));
-        let change = if disabled { None } else { change };
         let mut slider = div().id((id.clone(), "track")).relative().flex_1().min_w(px(108.)).h(px(24.))
             .role(Role::Slider).aria_label(label.clone()).aria_value(displayed.clone())
             .aria_numeric_value(value.into()).aria_min_numeric_value(range.min.into()).aria_max_numeric_value(range.max.into())
@@ -314,12 +305,12 @@ impl RenderOnce for ParameterSlider {
                 let offset = travel * range.fraction(value);
                 let x = origin.x + offset;
                 rect(window, origin - point(px(0.), px(1.)), size(travel, px(2.)), px(1.), alpha(t.text.primary, 0.1));
-                rect(window, origin - point(px(0.), px(1.)), size(offset, px(2.)), px(1.), if automatic { t.live } else { t.accent });
+                rect(window, origin - point(px(0.), px(1.)), size(offset, px(2.)), px(1.), t.accent);
                 if (value - range.default).abs() > f32::EPSILON {
                     rect(window, origin + point(travel * range.fraction(range.default) - px(0.5), -px(3.)),
                         size(px(1.), px(6.)), px(0.), alpha(t.text.secondary, 0.5));
                 }
-                let hot = !disabled && (focused || pointer.dragging.get() || b.contains(&window.mouse_position()));
+                let hot = focused || pointer.dragging.get() || b.contains(&window.mouse_position());
                 let r = px(if hot { 6. } else { 5. });
                 let thumb = point(x - r, origin.y - r);
                 rect(window, thumb, size(r * 2., r * 2.), r, t.text.strong);
@@ -389,13 +380,10 @@ impl RenderOnce for ParameterSlider {
                 .on_a11y_action(AccessibleAction::Decrement, move |_, w, cx| decrease((value - range.step).max(range.min), w, cx));
         }
         if let Some(text) = tooltip { slider = Tooltip::new(text).attach(slider, cx); }
-        div().w_full().min_w_0().flex().flex_col().when(disabled, |el| el.opacity(0.4))
+        div().w_full().min_w_0().flex().flex_col()
             .child(div().h(t.space.button).flex().items_center().gap(t.space.xs)
                 .child(Type::Label.style(div(), &t).w(label_width).min_w_0().flex_shrink_1().truncate().child(label))
-                .child(slider).child(readout_el)
-                .when(automatic, |el| el.child(Type::Caption.style(div(), &t).flex_none().px(t.space.xs)
-                    .rounded(t.radius.control).border_1().border_color(alpha(t.live, 0.4))
-                    .text_color(t.live).child("auto"))))
+                .child(slider).child(readout_el))
             .when(invalid, |el| el.child(Type::Caption.style(div(), &t).text_color(t.error)
                 .child(format!("{}–{}", number(range.min, precision), with_unit(range.max, precision, unit.as_ref())))))
     }

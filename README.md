@@ -97,6 +97,8 @@ Run `sonar-mixer` with no arguments to open the GUI. The **Mixer** tab has five 
 | `--write-mic-config` | Regenerate the PipeWire mic filter-chain config |
 
 Exit codes: `0` for success, `1` for a runtime failure, `2` for a usage error.
+`--write-mic-config` is an exception: it logs write failures but still exits
+with `0` for compatibility with systemd's `ExecStartPre`.
 
 **Config files** (`~/.config/sonar-mixer/`):
 

@@ -1,5 +1,4 @@
 use std::{cell::Cell, rc::Rc, time::Instant};
-use gpui_kit as gpui;
 use gpui_kit::{prelude::FluentBuilder as _, *};
 use super::{Change, Tooltip, paint_ring, rect};
 use crate::ui::theme::{Tokens, Type, alpha, ease_out, over};
@@ -10,18 +9,17 @@ struct MotionState { from: [f32; 2], to: [f32; 2], start: Instant }
 pub struct Switch {
     id: ElementId, checked: bool, disabled: bool,
     label: Option<SharedString>, name: Option<SharedString>, tooltip: Option<SharedString>,
-    focus: Option<FocusHandle>, change: Option<Change<bool>>,
+    change: Option<Change<bool>>,
 }
 
 impl Switch {
     pub fn new(id: impl Into<ElementId>, checked: bool) -> Self {
-        Self { id: id.into(), checked, disabled: false, label: None, name: None, tooltip: None, focus: None, change: None }
+        Self { id: id.into(), checked, disabled: false, label: None, name: None, tooltip: None, change: None }
     }
     pub fn label(mut self, label: impl Into<SharedString>) -> Self { self.label = Some(label.into()); self }
     pub fn accessibility_label(mut self, name: impl Into<SharedString>) -> Self { self.name = Some(name.into()); self }
     pub fn tooltip(mut self, text: impl Into<SharedString>) -> Self { self.tooltip = Some(text.into()); self }
     pub fn disabled(mut self, disabled: bool) -> Self { self.disabled = disabled; self }
-    pub fn focus(mut self, focus: &FocusHandle) -> Self { self.focus = Some(focus.clone()); self }
     pub fn on_change(mut self, change: impl Fn(bool, &mut Window, &mut App) + 'static) -> Self { self.change = Some(Rc::new(change)); self }
 }
 
@@ -36,8 +34,8 @@ impl RenderOnce for Switch {
         let to = [if checked { 1. } else { 0. }, if held { 1. } else { 0. }];
         let motion = window.use_keyed_state((self.id.clone(), "switch-motion"), cx,
             |_, _| MotionState { from: to, to, start: Instant::now() });
-        let focus = self.focus.unwrap_or_else(|| window.use_keyed_state((self.id.clone(), "switch-focus"), cx,
-            |_, cx| cx.focus_handle()).read(cx).clone());
+        let focus = window.use_keyed_state((self.id.clone(), "switch-focus"), cx,
+            |_, cx| cx.focus_handle()).read(cx).clone();
         let full = Tokens::get(cx).motion.switch;
         let [travel, squash] = motion.update(cx, |state, _| {
             let elapsed = state.start.elapsed();

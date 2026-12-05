@@ -1,5 +1,4 @@
 use std::rc::Rc;
-use gpui_kit as gpui;
 use gpui_kit::{prelude::FluentBuilder as _, *};
 
 use super::{Activate, Icon, Tooltip, icon, ring};

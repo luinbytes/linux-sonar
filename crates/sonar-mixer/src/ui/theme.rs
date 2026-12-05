@@ -1,7 +1,7 @@
 use std::{fs, path::{Path, PathBuf}, process::Command, sync::Arc, time::Duration};
 
 use anyhow::{Context as _, Result};
-use gpui_kit::{component::{ActiveTheme, theme::{Theme, ThemeMode}}, prelude::FluentBuilder as _, *};
+use gpui_kit::{component::{ActiveTheme, theme::{Theme, ThemeMode}}, *};
 use notify::{RecursiveMode, Watcher};
 use sonar_core::Channel;
 
@@ -67,7 +67,7 @@ pub struct Spacing {
 #[derive(Clone, Copy)]
 pub struct Radii {
     pub control: Pixels, pub well: Pixels, pub card: Pixels, pub popover: Pixels,
-    pub switch: Pixels, pub thumb: Pixels, pub track: Pixels, pub chatmix_handle: Pixels,
+    pub thumb: Pixels, pub track: Pixels, pub chatmix_handle: Pixels,
     pub app_mark: Pixels,
 }
 
@@ -75,10 +75,9 @@ pub struct Radii {
 pub struct Motion {
     pub instant: Duration, pub switch: Duration, pub menu_in: Duration, pub menu_out: Duration,
     pub tooltip_delay: Duration, pub tooltip_neighbor: Duration, pub tooltip_fade: Duration,
-    pub expand: Duration, pub toast_fade: Duration, pub toast_info: Duration,
-    pub toast_success: Duration, pub applied_hold: Duration, pub dial_hold: Duration,
-    pub spin: Duration, pub spin_delay: Duration, pub meter_release: Duration, pub live_pulse: Duration,
-    pub peak_hold: Duration, pub peak_fade: Duration,
+    pub toast_fade: Duration, pub toast_info: Duration,
+    pub toast_success: Duration, pub dial_hold: Duration,
+    pub spin: Duration, pub spin_delay: Duration, pub live_pulse: Duration,
 }
 
 impl Motion {
@@ -87,11 +86,11 @@ impl Motion {
         Self {
             instant: Duration::ZERO, switch: ms(120), menu_in: ms(100), menu_out: ms(80),
             tooltip_delay: Duration::from_millis(500), tooltip_neighbor: Duration::from_secs(1),
-            tooltip_fade: ms(100), expand: ms(120), toast_fade: ms(150),
+            tooltip_fade: ms(100), toast_fade: ms(150),
             toast_info: Duration::from_secs(4), toast_success: Duration::from_secs(3),
-            applied_hold: Duration::from_millis(1500), dial_hold: Duration::from_secs(2),
-            spin: ms(800), spin_delay: Duration::from_millis(300), meter_release: ms(250),
-            live_pulse: ms(1600), peak_hold: Duration::from_secs(1), peak_fade: ms(250),
+            dial_hold: Duration::from_secs(2),
+            spin: ms(800), spin_delay: Duration::from_millis(300),
+            live_pulse: ms(1600),
         }
     }
 }
@@ -103,7 +102,7 @@ pub struct Tokens {
     pub text: TextColors,
     pub accent: Hsla, pub accent_text: Hsla, pub on_accent: Hsla, pub focus: Hsla,
     pub live: Hsla, pub ok: Hsla, pub warn: Hsla, pub error: Hsla,
-    pub warn_bg: Hsla, pub error_bg: Hsla, pub error_border: Hsla, pub accent_bg: Hsla,
+    pub error_bg: Hsla, pub error_border: Hsla, pub accent_bg: Hsla,
     pub channels: [ChannelColor; 6],
     pub space: Spacing, pub radius: Radii, pub motion: Motion,
     pub ui_font: SharedString, pub mono_font: SharedString,
@@ -181,7 +180,7 @@ impl Tokens {
             border: Borders { hairline: alpha(primary, 0.12), control: alpha(primary, 0.20) },
             text: TextColors { strong, primary, secondary, disabled },
             accent, accent_text, on_accent, focus, live: accent_text, ok, warn, error,
-            warn_bg: alpha(warn, 0.12), error_bg: alpha(error, 0.14), error_border: alpha(error, 0.4),
+            error_bg: alpha(error, 0.14), error_border: alpha(error, 0.4),
             accent_bg: alpha(accent, 0.16),
             channels: [(0x4a9eff, 0x8cc1ff), (0xa855f7, 0xc08bfa), (0x22c55e, 0x6fe096),
                 (0xf59e0b, 0xf9c25a), (0xef4444, 0xf57c7c), (0xec4899, 0xf27db9)]
@@ -190,7 +189,7 @@ impl Tokens {
                 xxl: px(32.), header: px(40.), chatmix: px(64.), status: px(28.), preset: px(56.),
                 button: px(28.), field: px(32.), hairline: px(1.), focus: px(2.) },
             radius: Radii { control: px(4.), well: px(6.), card: px(8.), popover: px(10.),
-                switch: px(10.), thumb: px(2.), track: px(2.), chatmix_handle: px(7.), app_mark: px(6.) },
+                thumb: px(2.), track: px(2.), chatmix_handle: px(7.), app_mark: px(6.) },
             motion: Motion::new(reduced_motion), ui_font, mono_font, reduced_motion, mode,
             tabular: FontFeatures(Arc::new(vec![("tnum".into(), 1)])),
         }
@@ -272,11 +271,13 @@ pub(super) fn theme_path() -> Result<PathBuf> {
 pub(super) fn watch(path: &Path, changed: impl Fn() + Send + 'static) -> notify::Result<notify::RecommendedWatcher> {
     let target = path.to_owned();
     let Some(root) = path.ancestors().nth(3) else { unreachable!("Omarchy palette has three parents") };
-    let watch_root = root.ancestors().find(|ancestor| ancestor.is_dir()).unwrap_or(root);
     let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
         if let Ok(event) = event && (event.kind.is_modify() || event.kind.is_create() || event.kind.is_remove())
             && event.paths.iter().any(|path| target.starts_with(path)) { changed(); }
     })?;
-    watcher.watch(watch_root, RecursiveMode::Recursive)?;
+    if path.parent().is_some_and(Path::is_dir) {
+        // Watch the Omarchy tree so replacing its current theme is picked up.
+        watcher.watch(root, RecursiveMode::Recursive)?;
+    }
     Ok(watcher)
 }

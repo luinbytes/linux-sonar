@@ -16,7 +16,6 @@ pub struct Toast {
 impl Toast {
     pub fn new(kind: ToastKind, message: impl Into<SharedString>) -> Self { Self { kind, message: message.into(), action: None } }
     pub fn info(message: impl Into<SharedString>) -> Self { Self::new(ToastKind::Info, message) }
-    pub fn success(message: impl Into<SharedString>) -> Self { Self::new(ToastKind::Success, message) }
     pub fn error(message: impl Into<SharedString>) -> Self { Self::new(ToastKind::Error, message) }
     pub fn action(mut self, label: impl Into<SharedString>, call: impl Fn(&mut Window, &mut App) + 'static) -> Self {
         self.action = Some((label.into(), Rc::new(call))); self

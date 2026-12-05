@@ -4,7 +4,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}},
     thread,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, ensure};
@@ -21,6 +21,7 @@ pub const REPORT_LEN: usize = 64;
 pub const CENTER: (u8, u8) = (100, 100);
 pub const NO_DEVICE_RETRY: Duration = Duration::from_secs(5);
 pub const HID_ERROR_RETRY: Duration = Duration::from_secs(3);
+const STATUS_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Last headset dial report published by the daemon for the mixer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -86,9 +87,24 @@ impl Default for Base {
 }
 
 impl Base {
-    /// Read the persisted base, defaulting missing levels to unity (backend spec §3).
+    /// Read the stored base or return unity without inspecting or changing the live sinks.
     pub fn load() -> Result<Self> {
-        Self::load_from(&paths::chatmix_base()?)
+        Ok(Self::load_from(&paths::chatmix_base()?)?.unwrap_or_default())
+    }
+
+    /// Read the stored base, or capture and persist both live sink levels if the file is missing.
+    pub fn load_or_bootstrap(ids: &NodeIds) -> Result<Self> {
+        let path = paths::chatmix_base()?;
+        if let Some(base) = Self::load_from(&path)? {
+            return Ok(base);
+        }
+        let _lock = lock_config(&path)?;
+        if let Some(base) = Self::load_from(&path)? {
+            return Ok(base);
+        }
+        let base = Self::from_live(ids)?;
+        base.save_to(&path)?;
+        Ok(base)
     }
 
     /// Write the unattenuated levels atomically (backend spec §§3, 11).
@@ -98,12 +114,20 @@ impl Base {
         self.save_to(&path)
     }
 
-    fn load_from(path: &Path) -> Result<Self> {
+    fn load_from(path: &Path) -> Result<Option<Self>> {
         match fs::read(path) {
-            Ok(bytes) => Ok(serde_json::from_slice(&bytes).unwrap_or_default()),
-            Err(error) if error.kind() == ErrorKind::NotFound => Ok(Self::default()),
+            Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes).unwrap_or_default())),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error).with_context(|| format!("reading {}", path.display())),
         }
+    }
+
+    fn from_live(ids: &NodeIds) -> Result<Self> {
+        let volume = |channel| {
+            let id = ids.get(channel).with_context(|| format!("missing ChatMix sink: {channel:?}"))?;
+            pw::volume(id).map(|(volume, _)| volume)
+        };
+        Ok(Self { game: volume(Channel::Game)?, chat: volume(Channel::Chat)? })
     }
 
     fn save_to(&self, path: &Path) -> Result<()> {
@@ -120,7 +144,7 @@ pub fn update_base(channel: Channel, value: f32) -> Result<()> {
     }
     let path = paths::chatmix_base()?;
     let _lock = lock_config(&path)?;
-    let mut base = Base::load_from(&path)?;
+    let mut base = Base::load_from(&path)?.unwrap_or_default();
     match channel {
         Channel::Game => base.game = value,
         Channel::Chat => base.chat = value,
@@ -181,13 +205,18 @@ fn decode_dial(report: &[u8]) -> Option<(u8, u8)> {
     }
 }
 
-fn snapshot_base(ids: &NodeIds) -> Result<()> {
-    let path = paths::chatmix_base()?;
-    let _lock = lock_config(&path)?;
-    let volume = |channel| {
-        ids.get(channel).map_or(Ok(1.0), |id| pw::volume(id).map(|(volume, _)| volume))
+fn apply_report(ids: &NodeIds, last: Option<(u8, u8)>, dial: (u8, u8)) -> Result<()> {
+    let base = if last == Some(CENTER) && dial != CENTER {
+        // Only a known center-to-off-center transition makes live levels authoritative.
+        let path = paths::chatmix_base()?;
+        let _lock = lock_config(&path)?;
+        let base = Base::from_live(ids)?;
+        base.save_to(&path)?;
+        base
+    } else {
+        Base::load_or_bootstrap(ids)?
     };
-    Base { game: volume(Channel::Game)?, chat: volume(Channel::Chat)? }.save_to(&path)
+    apply(ids, dial, &base)
 }
 
 /// Reconnect to the headset until stopped; reset transition tracking on reconnect, snapshot
@@ -210,39 +239,40 @@ pub fn run_hid_loop(
                 return Ok(());
             };
             absent = false;
-            let mut last = match device.initial_dial() {
-                Ok(dial) => {
-                    publish_dial(true, dial, None);
-                    dial
-                }
-                Err(error) => {
-                    publish_dial(true, None, Some(format!("{error:#}")));
-                    None
-                }
+            let (mut dial, mut error) = match device.initial_dial() {
+                Ok(dial) => (dial, None),
+                Err(error) => (None, Some(format!("{error:#}"))),
             };
+            let mut last = None;
+            let mut published = Instant::now();
+            let mut changed = false;
+            publish_dial(true, dial, error.clone());
             println!("[sonar-daemon] ChatMix HID connected");
             while !stop.load(Ordering::Relaxed) {
-                let Some(dial) = device.read_dial(Duration::from_millis(100))? else { continue };
-                if last == Some(dial) || stop.load(Ordering::Relaxed) {
-                    continue;
-                }
-                let leaving_center = last.is_none_or(|last| last == CENTER) && dial != CENTER;
-                last = Some(dial);
-                let ids = *ids.lock().unwrap_or_else(|poison| poison.into_inner());
-                let update = (|| {
-                    if leaving_center {
-                        // External volume changes are authoritative while the dial is centered.
-                        snapshot_base(&ids)?;
+                if let Some(position) = dial.filter(|position| Some(*position) != last) {
+                    let ids = *ids.lock().unwrap_or_else(|poison| poison.into_inner());
+                    if ids.get(Channel::Game).is_some() && ids.get(Channel::Chat).is_some() {
+                        error = apply_report(&ids, last, position).err().map(|error| {
+                            eprintln!("[sonar-daemon] ChatMix levels: {error:#}");
+                            format!("{error:#}")
+                        });
+                        last = Some(position);
+                        changed = true;
+                        on_dial(position.0, position.1);
                     }
-                    // Reload on every event to pick up slider changes made off-center.
-                    apply(&ids, dial, &Base::load()?)
-                })();
-                let error = update.err().map(|error| {
-                    eprintln!("[sonar-daemon] ChatMix levels: {error:#}");
-                    format!("{error:#}")
-                });
-                publish_dial(true, Some(dial), error);
-                on_dial(dial.0, dial.1);
+                }
+                if changed || published.elapsed() >= STATUS_INTERVAL {
+                    publish_dial(true, dial, error.clone());
+                    published = Instant::now();
+                    changed = false;
+                }
+                if let Some(position) = device.read_dial(Duration::from_millis(100))? {
+                    if dial != Some(position) {
+                        dial = Some(position);
+                        error = None;
+                        changed = true;
+                    }
+                }
             }
             Ok(())
         })();

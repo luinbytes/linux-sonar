@@ -1,5 +1,7 @@
 use std::{
+    process::{Command, Stdio},
     sync::Mutex,
+    thread,
     time::{Duration, Instant},
 };
 
@@ -57,15 +59,20 @@ pub(super) fn resolve_target(key: &'static str) -> Result<&'static str> {
 /// Make the left channel of the stereo QuadCast available as a mono Pulse source.
 /// Verify the module load rather than swallowing failure (backend spec §§4, 11).
 pub fn ensure_hyperx_mono_source() -> Result<()> {
+    ensure_hyperx_mono_source_inner(true)
+}
+
+fn ensure_hyperx_mono_source_inner(use_cache: bool) -> Result<()> {
     let mut last_seen = REMAP_LAST_SEEN
         .lock()
         .map_err(|_| anyhow!("HyperX mono source lock poisoned"))?;
     // Expire the cache so unplugging the mic or restarting Pulse cannot stale it indefinitely.
-    if last_seen.is_some_and(|seen| seen.elapsed() < REMAP_CACHE_TTL) {
+    if use_cache && last_seen.is_some_and(|seen| seen.elapsed() < REMAP_CACHE_TTL) {
         return Ok(());
     }
-    let sources = command("pactl", &["list", "short", "sources"], PACTL_TIMEOUT)?;
-    if !sources.lines().any(|line| line.split_whitespace().nth(1) == Some(HYPERX_MONO_TARGET)) {
+    let sources = list_sources()?;
+    ensure!(has_source(&sources, HYPERX_TARGET), "HyperX microphone source is unavailable");
+    if !has_source(&sources, HYPERX_MONO_TARGET) {
         let module_index = command(
             "pactl",
             &[
@@ -87,11 +94,24 @@ pub fn ensure_hyperx_mono_source() -> Result<()> {
     Ok(())
 }
 
+fn list_sources() -> Result<String> {
+    command("pactl", &["list", "short", "sources"], PACTL_TIMEOUT)
+}
+
+fn has_source(sources: &str, target: &str) -> bool {
+    sources.lines().any(|line| line.split_whitespace().nth(1) == Some(target))
+}
+
 /// Validate and persist the input key, regenerate the graph, then restart the mic service.
 /// Do not live-relink: a mono/stereo change can crash the instantiated stereo RNNoise
 /// plugin (backend spec §§8, 11). A restart error is reported as `failed to restart service: …`.
 pub fn set_mic_input(key: &str) -> Result<()> {
-    ensure!(target_for_key(key).is_some(), "usage: sonar-mixer --set-mic-input <hyperx|hyperx_mono|arctis>");
+    let target = target_for_key(key)
+        .context("usage: sonar-mixer --set-mic-input <hyperx|hyperx_mono|arctis>")?;
+    if target == HYPERX_MONO_TARGET {
+        ensure_hyperx_mono_source_inner(false)?;
+    }
+    ensure!(has_source(&list_sources()?, target), "microphone source {target} is unavailable");
     MicConfig::update(|config| {
         config.state.mic_input = key.to_owned();
         Ok(())
@@ -115,10 +135,30 @@ pub fn play_switch_cue(key: &str) {
         .map(|out| !out.to_lowercase().contains("no"))
         .unwrap_or(true);
     if muted { return; }
-    let _ = std::process::Command::new("paplay")
-        .arg("--device=Sonar_Chat")
-        .arg(&path)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn();
+    let _ = thread::Builder::new().name("sonar-mic-cue".into()).spawn(move || {
+        let Ok(mut child) = Command::new("paplay")
+            .arg("--device=Sonar_Chat")
+            .arg(path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        else { return };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    thread::sleep(remaining.min(Duration::from_millis(25)));
+                }
+                Err(_) => break,
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    });
 }

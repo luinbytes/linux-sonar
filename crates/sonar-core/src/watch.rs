@@ -3,8 +3,12 @@ use std::{
     io::{BufRead, BufReader},
     os::unix::process::CommandExt,
     process::{Child, Command, Stdio},
-    sync::mpsc::{self, Receiver, SyncSender, TrySendError},
-    thread,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, SyncSender, TrySendError},
+    },
+    thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
@@ -22,31 +26,59 @@ const LEASE: Duration = Duration::from_secs(30);
 
 unsafe extern "C" {
     fn kill(pid: c_int, sig: c_int) -> c_int;
+    fn prctl(option: c_int, ...) -> c_int;
+}
+
+/// Owns the watcher and stops it, including its child process, on drop.
+pub struct Subscription {
+    pub events: Receiver<GraphEvent>,
+    stop: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl Drop for Subscription {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(worker) = self.worker.take() {
+            worker.thread().unpark();
+            let _ = worker.join();
+        }
+    }
 }
 
 /// Start `pactl subscribe` and coalesce event bursts into graph invalidations.
-/// The subscriber owns its lifetime and cleans up the child when it detects receiver drop
-/// (bounded by a subscription lease and reconnect even when the graph is idle).
-pub fn subscribe() -> Result<Receiver<GraphEvent>> {
-    let (send, receive) = mpsc::sync_channel(1);
-    thread::Builder::new().name("sonar-graph-watch".into())
-        .spawn(move || watch(send)).context("starting graph watcher")?;
-    Ok(receive)
+pub fn subscribe() -> Result<Subscription> {
+    let (send, events) = mpsc::sync_channel(1);
+    let stop = Arc::new(AtomicBool::new(false));
+    let worker_stop = Arc::clone(&stop);
+    let worker = thread::Builder::new().name("sonar-graph-watch".into())
+        .spawn(move || watch(send, &worker_stop)).context("starting graph watcher")?;
+    Ok(Subscription { events, stop, worker: Some(worker) })
 }
 
-fn watch(send: SyncSender<GraphEvent>) {
+fn watch(send: SyncSender<GraphEvent>, stop: &AtomicBool) {
     let mut reconnect = false;
-    loop {
-        let child = Command::new("stdbuf")
+    while !stop.load(Ordering::Relaxed) {
+        let mut command = Command::new("stdbuf");
+        command
             .args(["-oL", "pactl", "subscribe"])
             .env("LC_ALL", "C")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .process_group(0)
-            .spawn();
+            .process_group(0);
+        // If the app dies without running Drop (SIGTERM/SIGKILL, crash), the
+        // kernel still stops the watcher: PR_SET_PDEATHSIG(1) = SIGTERM(15).
+        // Survives stdbuf's exec into pactl. prctl is async-signal-safe.
+        unsafe {
+            command.pre_exec(|| {
+                prctl(1, 15 as std::ffi::c_ulong);
+                Ok(())
+            });
+        }
+        let child = command.spawn();
         let connected = match child {
-            Ok(child) => watch_child(child, &send, reconnect),
+            Ok(child) => watch_child(child, &send, reconnect, stop),
             Err(error) => {
                 if !reconnect {
                     eprintln!("[sonar-mixer] starting pactl subscribe: {error}");
@@ -58,27 +90,43 @@ fn watch(send: SyncSender<GraphEvent>) {
             return;
         }
         reconnect = true;
-        thread::sleep(RETRY);
+        let retry_at = Instant::now() + RETRY;
+        while !stop.load(Ordering::Relaxed) {
+            let delay = retry_at.saturating_duration_since(Instant::now());
+            if delay.is_zero() {
+                break;
+            }
+            thread::park_timeout(delay);
+        }
     }
 }
 
-fn watch_child(mut child: Child, send: &SyncSender<GraphEvent>, reconnect: bool) -> bool {
+fn watch_child(mut child: Child, send: &SyncSender<GraphEvent>, reconnect: bool, stop: &AtomicBool) -> bool {
     let stdout = child.stdout.take().expect("pactl stdout is piped");
     thread::scope(|scope| {
         let (event, events) = mpsc::sync_channel(1);
+        let watcher = thread::current();
         scope.spawn(move || {
             for line in BufReader::new(stdout).lines().map_while(std::io::Result::ok) {
-                if is_graph_event(&line) && event.send(()).is_err() {
-                    break;
+                if is_graph_event(&line) {
+                    match event.try_send(()) {
+                        Ok(()) => watcher.unpark(),
+                        Err(TrySendError::Full(_)) => {}
+                        Err(TrySendError::Disconnected(_)) => break,
+                    }
                 }
             }
+            drop(event);
+            watcher.unpark();
         });
 
-        // Receiver has no disconnect query, so periodically renew the subscription
-        // and invalidate the graph to cover events missed during the reconnect.
+        // Invalidate on reconnect to cover changes missed while disconnected.
         let deadline = Instant::now() + LEASE;
         let mut pending = reconnect.then(|| Instant::now() + DEBOUNCE);
         let connected = loop {
+            if stop.load(Ordering::Relaxed) {
+                break false;
+            }
             let now = Instant::now();
             if pending.is_some_and(|time| time <= now) {
                 if !invalidate(send) {
@@ -90,14 +138,16 @@ fn watch_child(mut child: Child, send: &SyncSender<GraphEvent>, reconnect: bool)
                 break true;
             }
             let wake_at = pending.unwrap_or(deadline).min(deadline);
-            match events.recv_timeout(wake_at.saturating_duration_since(now)) {
+            match events.try_recv() {
                 Ok(()) => {
                     pending.get_or_insert_with(|| Instant::now() + DEBOUNCE);
                 }
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    if let Some(deliver_at) = pending {
-                        thread::sleep(deliver_at.saturating_duration_since(Instant::now()));
+                Err(mpsc::TryRecvError::Empty) => {
+                    // Both the reader and Subscription::drop wake this thread.
+                    thread::park_timeout(wake_at.saturating_duration_since(now));
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    if pending.is_some() {
                         break invalidate(send);
                     }
                     break true;

@@ -1,5 +1,4 @@
 use std::{cell::Cell, rc::Rc, time::Instant};
-use gpui_kit as gpui;
 use gpui_kit::{base::{Popover, PopoverState, actions::{Cancel, Confirm}}, prelude::FluentBuilder as _, *};
 use sonar_core::Channel;
 use super::{Activate, Change, Chip, Icon, Tooltip, dot, icon, popup_surface, ring};
@@ -9,7 +8,6 @@ use crate::ui::theme::{Tokens, Type, ease_out, over};
 pub enum SelectItem {
     Option { value: SharedString, label: SharedString, caption: Option<SharedString>, channel: Option<Channel> },
     Group(SharedString),
-    Divider,
 }
 
 impl SelectItem {
@@ -24,7 +22,6 @@ impl SelectItem {
         Self::Option { value: channel.name().into(), label: channel.label().into(), caption: None, channel: Some(channel) }
     }
     pub fn group(label: impl Into<SharedString>) -> Self { Self::Group(label.into()) }
-    pub fn divider() -> Self { Self::Divider }
     fn value(&self) -> Option<&SharedString> { if let Self::Option { value, .. } = self { Some(value) } else { None } }
 }
 
@@ -206,7 +203,6 @@ impl RenderOnce for Select {
                         cx.stop_propagation();
                     });
                 wrapper.children(items.iter().enumerate().map(|(i, item)| match item {
-                    SelectItem::Divider => div().mx(px(6.)).my(t.space.xs).h(px(1.)).bg(t.border.hairline).into_any_element(),
                     SelectItem::Group(label) => Type::Small.style(div(), &t).px(t.space.md).py(t.space.xs)
                         .child(label.clone()).into_any_element(),
                     SelectItem::Option { value, label, caption, channel } => {
