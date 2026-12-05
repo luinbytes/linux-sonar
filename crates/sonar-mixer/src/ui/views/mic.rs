@@ -21,6 +21,8 @@ const DEVICES: [(&str, &str, &str); 3] = [
 ];
 const APPLY_INDICATOR: Duration = Duration::from_millis(300);
 const APPLIED_INDICATOR: Duration = Duration::from_millis(1500);
+const SIDEBAR_BREAKPOINT: Pixels = px(860.);
+const CHAIN_GRID_BREAKPOINT: Pixels = px(960.);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Anchor { Preset, Save, Delete, More }
@@ -56,11 +58,13 @@ pub struct MicView {
     eq_focus: [FocusHandle; 6],
     eq_pointer: [Rc<BandPointer>; 6],
     card_focus: [FocusHandle; 5],
+    sidebar_focus: FocusHandle,
+    chain_scroll: ScrollHandle,
     eq_invalid: bool,
     live_epoch: Instant,
     live_action: Option<(String, Instant)>,
     deadline: Option<Instant>,
-    _subscriptions: [Subscription; 3],
+    _subscriptions: Vec<Subscription>,
 }
 
 impl MicView {
@@ -105,12 +109,31 @@ impl MicView {
             }
             cx.notify();
         });
+        let sidebar_focus = cx.focus_handle();
+        let card_focus = std::array::from_fn(|_| cx.focus_handle());
+        let mut subscriptions = vec![name_events, eq_events, changes];
+        subscriptions.push(cx.on_focus_in(&sidebar_focus, window, |this, window, _| {
+            if window.last_input_was_keyboard() && window.viewport_size().width < SIDEBAR_BREAKPOINT {
+                this.chain_scroll.scroll_to_item(0);
+                window.refresh();
+            }
+        }));
+        for (index, focus) in card_focus.iter().enumerate() {
+            subscriptions.push(cx.on_focus_in(focus, window, move |this, window, cx| {
+                if !window.last_input_was_keyboard() { return; }
+                let width = window.viewport_size().width;
+                let row = if width >= CHAIN_GRID_BREAKPOINT { [0, 0, 1, 2, 2][index] } else { index };
+                let before = usize::from(width < SIDEBAR_BREAKPOINT) + usize::from(filter_stopped(this.state.read(cx)));
+                this.chain_scroll.scroll_to_item(row + before);
+                window.refresh();
+            }));
+        }
         Self { state, name, panel: None, error: None, cancel_focus: cx.focus_handle(), eq_input, eq_edit: None,
             eq_invalid: false, eq_focus: std::array::from_fn(|_| cx.focus_handle()),
             eq_pointer: std::array::from_fn(|_| Rc::new(BandPointer::default())),
-            card_focus: std::array::from_fn(|_| cx.focus_handle()),
+            card_focus, sidebar_focus, chain_scroll: ScrollHandle::new(),
             live_epoch: Instant::now(), live_action: None, deadline: None,
-            _subscriptions: [name_events, eq_events, changes] }
+            _subscriptions: subscriptions }
     }
 
     pub fn open_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -504,6 +527,10 @@ fn db_text(db: f64, precision: usize, signed: bool) -> String {
     format!("{} dB", digits.replace('-', "−"))
 }
 
+fn filter_stopped(state: &AppState) -> bool {
+    matches!(state.load, LoadState::Ready) && !state.filter_running
+}
+
 #[derive(Clone, Copy)]
 enum Effect { Noise, Gate, Eq, Compressor, Limiter }
 
@@ -567,16 +594,15 @@ impl MicView {
         let body = if matches!(effect, Effect::Eq) {
             div().flex().flex_col().gap(t.space.md)
                 .child(eq_plot(&effects.eq, t))
-                .child(div().w(px(304.)).flex().justify_between().children(
+                .child(div().w_full().flex().justify_between().children(
                     effects.eq.bands.iter().enumerate().map(|(index, band)|
                         self.eq_band(index, band.kind, band.freq, band.gain_db, t, window, cx))))
         } else {
-            let width = window.viewport_size().width;
-            self.parameters(effect, effects, t, width < px(860.) || width >= px(952.))
+            self.parameters(effect, effects, t)
         };
         let border = t.border.control;
         let focus = &self.card_focus[index as usize - 1];
-        card(t).id(("mic-effect", index as usize)).self_start().w_full()
+        card(t).id(("mic-effect", index as usize)).self_start().w_full().flex_none()
             .hover(move |el| el.border_color(border))
             .track_focus(focus).when(focus.contains_focused(window, cx), |el| el.border_color(border))
             .child(div().flex().items_center().h(t.space.field).gap(t.space.sm)
@@ -588,7 +614,7 @@ impl MicView {
             .child(body.when(!enabled, |el| el.opacity(0.6)))
     }
 
-    fn parameters(&self, effect: Effect, effects: &Effects, t: &Tokens, paired: bool) -> Div {
+    fn parameters(&self, effect: Effect, effects: &Effects, t: &Tokens) -> Div {
         const ATTACK: SliderRange = SliderRange::new(0.1, 500., 1., 20.);
         const RELEASE: SliderRange = SliderRange::new(1., 2000., 1., 250.);
         const ATTACK_HELP: &str = "How quickly the effect responds after the signal crosses the threshold.";
@@ -600,36 +626,28 @@ impl MicView {
                 ParameterSlider::new(concat!("mic-", stringify!($effect), "-", stringify!($key)),
                     $label, effects.$effect.$key as f32, $range)
                     .unit($unit, $precision).tooltip($help)
+                    .widths(px(88.), px(72.))
                     .on_change(move |value, _, cx| state.update(cx, |state, cx|
                         state.update_effects(move |effects| effects.$effect.$key = f64::from(value), cx)))
             }};
         }
         let attack = |ms: f32| if ms < 10. { format!("{ms:.1} ms") } else { format!("{ms:.0} ms") };
         let body = div().flex().flex_col().gap(t.space.sm);
-        let pair = |left: ParameterSlider, right: ParameterSlider| {
-            if !paired { return div().flex().flex_col().gap(t.space.sm).child(left).child(right); }
-            div().flex().gap(t.space.sm).children([left, right].map(|slider|
-                div().flex_1().min_w_0().child(slider.widths(px(55.), px(48.)))))
-        };
         match effect {
             Effect::Noise => body.child(slider!(rnnoise.threshold, "Strength", SliderRange::new(0., 100., 1., 50.),
                 "%", 0, "RNNoise voice-activity threshold, measured in percent. Higher settings remove more noise but can cut quiet speech.")),
             Effect::Gate => body
-                .child(pair(
-                    slider!(gate.threshold_db, "Threshold", SliderRange::new(-80., 0., 1., -40.),
-                        "dB", 0, "Signal level below which the gate starts to attenuate."),
-                    slider!(gate.attack, "Attack", ATTACK, "ms", 0, ATTACK_HELP).format(attack)))
-                .child(pair(
-                    slider!(gate.release, "Release", RELEASE, "ms", 0, RELEASE_HELP),
-                    slider!(gate.ratio, "Ratio", SliderRange::new(1., 20., 0.1, 2.), ":1", 1, RATIO_HELP))),
+                .child(slider!(gate.threshold_db, "Threshold", SliderRange::new(-80., 0., 1., -40.),
+                    "dB", 0, "Signal level below which the gate starts to attenuate."))
+                .child(slider!(gate.attack, "Attack", ATTACK, "ms", 0, ATTACK_HELP).format(attack))
+                .child(slider!(gate.release, "Release", RELEASE, "ms", 0, RELEASE_HELP))
+                .child(slider!(gate.ratio, "Ratio", SliderRange::new(1., 20., 0.1, 2.), ":1", 1, RATIO_HELP)),
             Effect::Compressor => body
-                .child(pair(
-                    slider!(compressor.threshold_db, "Threshold", SliderRange::new(-60., 0., 1., -18.),
-                        "dB", 0, "Signal level above which the compressor starts to attenuate."),
-                    slider!(compressor.ratio, "Ratio", SliderRange::new(1., 20., 0.1, 3.), ":1", 1, RATIO_HELP)))
-                .child(pair(
-                    slider!(compressor.attack, "Attack", ATTACK, "ms", 0, ATTACK_HELP).format(attack),
-                    slider!(compressor.release, "Release", RELEASE, "ms", 0, RELEASE_HELP)))
+                .child(slider!(compressor.threshold_db, "Threshold", SliderRange::new(-60., 0., 1., -18.),
+                    "dB", 0, "Signal level above which the compressor starts to attenuate."))
+                .child(slider!(compressor.ratio, "Ratio", SliderRange::new(1., 20., 0.1, 3.), ":1", 1, RATIO_HELP))
+                .child(slider!(compressor.attack, "Attack", ATTACK, "ms", 0, ATTACK_HELP).format(attack))
+                .child(slider!(compressor.release, "Release", RELEASE, "ms", 0, RELEASE_HELP))
                 .child(slider!(compressor.makeup_db, "Makeup", SliderRange::new(0., 24., 0.5, 9.),
                     "dB", 1, "Output gain added after compression.")),
             Effect::Limiter => body.child(slider!(limiter.ceiling_db, "Ceiling", SliderRange::new(-20., 0., 0.1, -1.),
@@ -641,12 +659,13 @@ impl MicView {
     fn eq_band(&self, index: usize, kind: EqBandKind, hz: f64, value: f64,
         t: &Tokens, window: &Window, cx: &Context<Self>) -> Div {
         let range = SliderRange::new(-12., 12., 0.5, 0.);
-        let freq = if hz >= 1000. { format!("{} kHz", hz / 1000.) } else { format!("{hz} Hz") };
-        let (prefix, name) = match kind {
-            EqBandKind::Ls => ("LS ", format!("Low shelf, {freq}")),
-            EqBandKind::Hs => ("HS ", format!("High shelf, {freq}")),
-            _ => ("", format!("EQ band, {freq}")),
+        let freq = if hz >= 1000. { format!("{}k", hz / 1000.) } else { format!("{hz:.0}") };
+        let shelf = match kind {
+            EqBandKind::Ls => Some("Low shelf"),
+            EqBandKind::Hs => Some("High shelf"),
+            _ => None,
         };
+        let name = format!("{}, {hz} Hz", shelf.unwrap_or("EQ band"));
         let shown = db_text(value, 1, true);
         let focus = self.eq_focus[index].clone();
         let pointer = self.eq_pointer[index].clone();
@@ -728,13 +747,16 @@ impl MicView {
                 }).into_any_element()
         } else {
             Type::ReadoutSmall.style(div(), t).id(("mic-eq-value", index)).h(px(20.)).text_right()
-                .w_full().cursor_pointer().child(shown)
+                .w_full().whitespace_nowrap().cursor_pointer().child(shown)
                 .on_click(move |_, window, cx| {
                     let _ = on_edit.update(cx, |this, cx| this.edit_band(index, value, edit_focus.clone(), window, cx));
                 }).into_any_element()
         };
-        div().w(px(50.)).flex().flex_col().items_center().gap(t.space.xs)
-            .child(track).child(edit).child(caption(t, format!("{prefix}{freq}")).text_center())
+        div().w(px(72.)).flex_none().flex().flex_col().items_center().gap(t.space.xs)
+            .child(track).child(edit)
+            .child(div().h(px(28.)).w_full().text_center()
+                .child(caption(t, freq).truncate())
+                .children(shelf.map(|name| caption(t, name).whitespace_nowrap())))
     }
 
     fn edit_band(&mut self, index: usize, value: f64, focus: FocusHandle, window: &mut Window, cx: &mut Context<Self>) {
@@ -796,7 +818,7 @@ fn eq_plot(eq: &Eq, t: &Tokens) -> Div {
     // The backend plugin remains authoritative for the actual transfer function.
     let bands = eq.bands.each_ref().map(|band| (band.kind, band.freq.max(1.).log2(), band.gain_db));
     let theme = t.clone();
-    div().relative().w(px(304.)).h(px(56.)).overflow_hidden()
+    div().relative().w_full().h(px(56.)).overflow_hidden()
         .rounded(t.radius.well).bg(t.surface.well).border_1().border_color(t.border.hairline)
         .child(canvas(|_, _, _| (), move |bounds, (), window, _| {
             let left = 20_f64.log2();
@@ -840,42 +862,47 @@ impl Render for MicView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.schedule_status(cx);
         let t = Tokens::get(cx).clone();
-        let narrow = window.viewport_size().width < px(860.);
+        let width = window.viewport_size().width;
+        let narrow = width < SIDEBAR_BREAKPOINT;
         let preset = self.preset_bar(&t, window, cx);
         let left = div().w(px(272.)).flex_none().flex().flex_col().gap(t.space.lg)
             .child(self.input_section(&t, cx))
             .child(div().h(t.space.hairline).bg(t.border.hairline))
-            .child(self.live_section(&t, window, cx));
-        let state = self.state.read(cx);
-        let effects = &state.mic.effects;
-        let ready = matches!(state.load, LoadState::Ready);
-        let down = ready && !state.filter_running;
-        let effect = |effect| self.effect(effect, effects, &t, window, cx);
-        let cards = if narrow {
-            div().flex().flex_col().gap(t.space.lg).children(
-                [Effect::Noise, Effect::Gate, Effect::Eq, Effect::Compressor, Effect::Limiter].map(effect))
-        } else {
-            let row = |a, b| div().flex().gap(t.space.lg).children([a, b].map(|kind|
-                div().flex_1().min_w_0().child(effect(kind))));
-            div().flex().flex_col().gap(t.space.lg).child(row(Effect::Noise, Effect::Limiter))
-                .child(row(Effect::Gate, Effect::Compressor)).child(effect(Effect::Eq))
-        };
-        let mut chain = div().flex_1().min_w_0().flex().flex_col().gap(t.space.lg);
-        if down {
+            .child(self.live_section(&t, window, cx))
+            .id("mic-sidebar").track_focus(&self.sidebar_focus)
+            .when(!narrow, |el| el.py(t.space.lg).overflow_y_scroll());
+        let (inline_sidebar, fixed_sidebar) = if narrow { (Some(left), None) } else { (None, Some(left)) };
+        // Built before `state`/`effect` borrow window and cx for the cards.
+        let stopped = filter_stopped(self.state.read(cx)).then(|| {
             let start = state_button(&self.state, "mic-start-filter", "Start", ButtonKind::Secondary, AppState::start_filter);
-            chain = chain.child(card(&t).child(div().flex().items_center().gap(t.space.sm)
+            card(&t).flex_none().child(div().flex().items_center().gap(t.space.sm)
                 .child(icon(Icon::Warning, px(14.)).text_color(t.warn))
                 .child(Type::Body.style(div(), &t).flex_1().child("The mic filter chain is stopped. Processing is off."))
-                .child(start.element(window, cx))));
-        }
+                .child(start.element(window, cx)))
+        });
+        let state = self.state.read(cx);
+        let effects = &state.mic.effects;
+        let effect = |effect| self.effect(effect, effects, &t, window, cx);
+        let chain = div().id("mic-scroll").flex_1().min_h_0().min_w_0()
+            .flex().flex_col().gap(t.space.lg).pt(t.space.lg).pb(t.space.md)
+            .overflow_y_scroll().track_scroll(&self.chain_scroll)
+            .children(inline_sidebar).children(stopped);
+        let chain = if width >= CHAIN_GRID_BREAKPOINT {
+            let row = |a, b| div().flex_none().flex().items_start().gap(t.space.lg).children([a, b].map(|kind|
+                div().flex_1().min_w_0().child(effect(kind))));
+            chain.child(row(Effect::Noise, Effect::Gate)).child(effect(Effect::Eq))
+                .child(row(Effect::Compressor, Effect::Limiter))
+        } else {
+            chain.children([Effect::Noise, Effect::Gate, Effect::Eq, Effect::Compressor, Effect::Limiter].map(effect))
+        };
         let footer = self.footer(&t, window, cx);
         div().id("mic-view").key_context("SonarMic").flex_1().min_h_0().min_w_0().flex().flex_col()
             .bg(t.surface.window).px(t.space.xl)
             .on_action(cx.listener(|this, _: &SavePreset, window, cx| this.open_save(window, cx)))
             .child(preset)
-            .child(div().id("mic-scroll").flex_1().min_h_0().overflow_y_scroll().pt(t.space.lg).pb(t.space.md)
-                .child(div().flex().gap(t.space.lg).items_start().when(narrow, |el| el.flex_col().items_stretch())
-                    .child(left).child(chain.child(cards).child(footer))))
+            .child(div().flex_1().min_h_0().flex().gap(t.space.lg).children(fixed_sidebar)
+                .child(div().flex_1().min_h_0().min_w_0().flex().flex_col()
+                    .child(chain).child(footer.flex_none().pb(t.space.md))))
     }
 }
 

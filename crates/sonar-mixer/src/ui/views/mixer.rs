@@ -397,7 +397,7 @@ impl MixerView {
         if let Some(base) = base { fader = fader.base(base); }
         let mute = self.state.clone();
         let focus = self.faders[i].clone();
-        div().id(("channel-strip", i)).w(px(STRIP_WIDTH)).flex_none().flex().flex_col()
+        div().id(("channel-strip", i)).w(px(STRIP_WIDTH)).flex_none().flex().flex_col().justify_center()
             .when(i < 5, |el| el.mr(if i == 4 { t.space.xl } else { t.space.md }))
             .on_key_down(move |event, window, cx| {
                 if can_edit && focus.is_focused(window) && event.keystroke.key == "0"
@@ -407,18 +407,21 @@ impl MixerView {
                     cx.stop_propagation();
                 }
             })
-            .child(Type::Label.style(div(), t).h(px(20.)).px(t.space.sm).flex().items_center().gap(t.space.xs)
+            .child(Type::Label.style(div(), t).h(px(20.)).flex_none().px(t.space.sm).flex().items_center().gap(t.space.xs)
                 .text_color(if muted_colors { t.text.disabled } else { colors.label })
                 .child(dot(if muted_colors { t.text.disabled } else { colors.fill })).child(name)
                 .when(live, |el| el.child(
                     Type::Caption.style(div(), t).flex().items_center().gap(t.space.xs).ml_auto()
                         .text_color(t.live).child(dot(alpha(t.live, live_opacity))).child("Live"),
                 )))
-            .child(caption_row)
-            .child(div().mt(t.space.md).child(fader))
-            .child(div().mt(t.space.md).pr(t.space.sm).flex().justify_end()
+            .child(caption_row.flex_none())
+            .child(div().relative().mt(t.space.md).flex_1().max_h(px(460.))
+                .when(channel.is_none(), |el| el.child(div().absolute().left(-t.space.md)
+                    .top_0().bottom_0().w(t.space.hairline).bg(t.border.hairline)))
+                .child(fader))
+            .child(div().mt(t.space.sm).flex_none().flex().justify_center()
                 .child(self.readout(i, level.volume, available, can_edit, level.write_failed, t, window, cx)))
-            .child(div().mt(t.space.md)
+            .child(div().mt(t.space.xs).flex_none()
                 .child(Button::new(("channel-mute", i)).width(px(STRIP_WIDTH)).focus(&self.mutes[i])
                     .label(if level.muted { "Muted" } else { "Mute" }).pressed(level.muted).muted(level.muted)
                     .accessibility_label(format!("Mute {name}"))
@@ -518,7 +521,7 @@ impl MixerView {
                 )),
         ))
         .child(div().id("mixer-vertical").flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.vertical)
-            .child(div().id("mixer-channels").w_full().flex().px(padding).py(t.space.lg)
+            .child(div().id("mixer-channels").w_full().h_full().min_h(px(338.)).flex().px(padding).py(t.space.lg)
                 .overflow_x_scroll().track_scroll(&self.horizontal).children(strips)))
     }
 }

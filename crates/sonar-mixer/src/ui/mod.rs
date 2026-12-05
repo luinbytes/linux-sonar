@@ -5,7 +5,7 @@ pub(crate) mod views;
 
 use std::{cell::RefCell, rc::Rc};
 use gpui_kit::{base::Popover, component::TitleBar, prelude::FluentBuilder as _, *};
-use components::{Button, Icon, dot, popup_surface, ring};
+use components::{Button, Icon, dot, popup_surface};
 use state::{AppState, ApplyState, LoadState, Page, WindowState};
 use theme::{Tokens, Type, alpha};
 use views::{MicView, MixerView, RoutingPanel};
@@ -95,7 +95,7 @@ impl Root {
         self.tabs[0].focus(window, cx);
     }
 
-    fn header(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+    fn header(&self, _window: &mut Window, cx: &mut Context<Self>) -> Div {
         let t = Tokens::get(cx).clone();
         let state = self.state.read(cx);
         let page = state.window.page;
@@ -115,7 +115,8 @@ impl Root {
                 .when(tab == Page::Mic && live, |el| el.child(dot(t.live)))
                 .id(label).role(Role::Tab).aria_selected(active).aria_label(label).track_focus(focus).tab_stop(true)
                 .cursor_pointer().hover({ let primary = t.text.primary; move |s| s.text_color(primary) })
-                .when(focus.is_focused(window), |el| el.child(ring(t.radius.control, px(3.), t.focus)))
+                .rounded(t.radius.control).border_2().border_color(transparent_black())
+                .focus_visible({ let focus = t.focus; move |s| s.border_color(focus) })
                 .on_click(click)
                 .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
                     let _ = a11y.update(cx, |this, cx| this.set_page(tab, window, cx));

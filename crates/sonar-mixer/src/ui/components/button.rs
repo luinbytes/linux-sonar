@@ -62,7 +62,9 @@ impl Button {
         let (bg, fg, border) = if self.disabled {
             if self.kind == ButtonKind::Primary { (alpha(t.accent, 0.3), alpha(t.on_accent, 0.5), border) }
             else { (bg, t.text.disabled, alpha(border, 0.5)) }
-        } else if self.pressed == Some(true) && self.kind == ButtonKind::Ghost { (t.surface.hover, t.text.strong, border) }
+        } else if self.pressed == Some(true) && self.kind == ButtonKind::Ghost && !self.muted {
+            (t.surface.hover, t.text.strong, border)
+        }
         else { (bg, fg, border) };
         let icon_only = self.label.is_none();
         let name = self.name.or_else(|| self.label.clone()).or_else(|| self.tooltip.clone());

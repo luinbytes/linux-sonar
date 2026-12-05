@@ -152,7 +152,7 @@ impl RenderOnce for Fader {
         let focused = focus.is_focused(window);
         let enabled = !(disabled || unavailable);
         let change = if enabled { change } else { None };
-        let mut el = div().id(id.clone()).relative().w(px(104.)).mx(px(-4.)).h(px(260.)).flex_none().role(Role::Slider)
+        let mut el = div().id(id.clone()).relative().w(px(104.)).mx(px(-4.)).h_full().flex_none().role(Role::Slider)
             .aria_label(name).aria_value(format!("{:.0} percent", value * 100.))
             .aria_numeric_value(f64::from(value) * 100.).aria_min_numeric_value(0.).aria_max_numeric_value(150.)
             .aria_numeric_value_step(1.).aria_orientation(Orientation::Vertical)
@@ -303,7 +303,7 @@ impl RenderOnce for ParameterSlider {
         let focused = focus.is_focused(window);
         let displayed = format.as_ref().map_or_else(|| with_unit(value, precision, unit.as_ref()), |format| format(value));
         let change = if disabled { None } else { change };
-        let mut slider = div().id((id.clone(), "track")).relative().flex_1().min_w(px(24.)).h(px(24.))
+        let mut slider = div().id((id.clone(), "track")).relative().flex_1().min_w(px(108.)).h(px(24.))
             .role(Role::Slider).aria_label(label.clone()).aria_value(displayed.clone())
             .aria_numeric_value(value.into()).aria_min_numeric_value(range.min.into()).aria_max_numeric_value(range.max.into())
             .aria_numeric_value_step(range.step.into()).aria_orientation(Orientation::Horizontal)
@@ -389,12 +389,13 @@ impl RenderOnce for ParameterSlider {
                 .on_a11y_action(AccessibleAction::Decrement, move |_, w, cx| decrease((value - range.step).max(range.min), w, cx));
         }
         if let Some(text) = tooltip { slider = Tooltip::new(text).attach(slider, cx); }
-        div().flex().flex_col().when(disabled, |el| el.opacity(0.4))
+        div().w_full().min_w_0().flex().flex_col().when(disabled, |el| el.opacity(0.4))
             .child(div().h(t.space.button).flex().items_center().gap(t.space.xs)
-                .child(Type::Label.style(div(), &t).w(label_width).flex_none().truncate().child(label))
+                .child(Type::Label.style(div(), &t).w(label_width).min_w_0().flex_shrink_1().truncate().child(label))
                 .child(slider).child(readout_el)
-                .when(automatic, |el| el.child(Type::Caption.style(div(), &t).px(px(4.)).rounded(t.radius.control)
-                    .border_1().border_color(alpha(t.live, 0.4)).text_color(t.live).child("auto"))))
+                .when(automatic, |el| el.child(Type::Caption.style(div(), &t).flex_none().px(t.space.xs)
+                    .rounded(t.radius.control).border_1().border_color(alpha(t.live, 0.4))
+                    .text_color(t.live).child("auto"))))
             .when(invalid, |el| el.child(Type::Caption.style(div(), &t).text_color(t.error)
                 .child(format!("{}–{}", number(range.min, precision), with_unit(range.max, precision, unit.as_ref())))))
     }

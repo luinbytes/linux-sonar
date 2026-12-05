@@ -105,7 +105,7 @@ pub fn icon(name: Icon, size: Pixels) -> Div {
     div().flex_none().flex().items_center().justify_center().size(size)
         .when(matches!(name, Icon::Speaker | Icon::SpeakerOff | Icon::Sidebar), |el| el.relative().left(px(1.)))
         .when(name == Icon::Warning, |el| el.relative().top(px(0.5)))
-        .child(svg().path(name.asset()).size(size))
+        .child(gpui_kit::component::Icon::default().path(name.asset()).size(size))
 }
 
 pub(super) struct Assets;
