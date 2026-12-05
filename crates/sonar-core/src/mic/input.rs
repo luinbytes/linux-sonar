@@ -112,16 +112,36 @@ pub fn set_mic_input(key: &str) -> Result<()> {
         ensure_hyperx_mono_source_inner(false)?;
     }
     ensure!(has_source(&list_sources()?, target), "microphone source {target} is unavailable");
-    MicConfig::update(|config| {
-        config.state.mic_input = key.to_owned();
-        Ok(())
+    let previous = MicConfig::update(|config| {
+        Ok(std::mem::replace(&mut config.state.mic_input, key.to_owned()))
     })?;
-    service::write_conf()?;
 
     // pactl move-source-output reconfigures the channel count mid-stream and can
     // SEGV in RnNoiseStereo::process(); restart to instantiate the right format.
     // Sonar_Mic lingers in the graph so connected clients can survive the restart.
+    apply_or_rollback(apply_input, || {
+        MicConfig::update(|config| {
+            config.state.mic_input = previous;
+            Ok(())
+        })?;
+        apply_input()
+    })
+}
+
+fn apply_input() -> Result<()> {
+    service::write_conf()?;
     service::restart_service()
+}
+
+fn apply_or_rollback(
+    apply: impl FnOnce() -> Result<()>,
+    rollback: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let result = apply();
+    if result.is_err() && let Err(error) = rollback() {
+        eprintln!("[sonar] restoring previous microphone input: {error:#}");
+    }
+    result
 }
 
 /// Play the soft keystroke cue for `key` into Sonar_Chat (the headset), so you
@@ -161,4 +181,23 @@ pub fn play_switch_cue(key: &str) {
         let _ = child.kill();
         let _ = child.wait();
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{anyhow, apply_or_rollback};
+
+    #[test]
+    fn input_failure_attempts_rollback_and_preserves_original_error() {
+        let mut restored = false;
+        let error = apply_or_rollback(
+            || Err(anyhow!("switch failed")),
+            || {
+                restored = true;
+                Err(anyhow!("rollback failed"))
+            },
+        ).unwrap_err();
+        assert!(restored);
+        assert_eq!(error.to_string(), "switch failed");
+    }
 }

@@ -1,9 +1,13 @@
 use std::{
+    fs,
+    io::ErrorKind,
+    path::PathBuf,
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
 
 use crate::{
     paths,
@@ -21,6 +25,57 @@ const MUTE_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// The user unit that invokes `sonar-mixer --write-mic-config` before starting PipeWire.
 pub const SERVICE_NAME: &str = "sonar-mic-filterchain.service";
+
+#[derive(Serialize, Deserialize)]
+struct Applied {
+    fingerprint: String,
+    applied_at: u64,
+}
+
+/// Stable FNV-1a fingerprint of the rendered configuration bytes.
+pub fn fingerprint(conf: &str) -> String {
+    let hash = conf.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    });
+    format!("{hash:016x}")
+}
+
+fn applied_path() -> std::io::Result<PathBuf> {
+    Ok(paths::live_status()?.with_file_name("mic-applied.json"))
+}
+
+/// Read the last successfully applied configuration, if one has been recorded.
+pub fn applied_fingerprint() -> Result<Option<String>> {
+    let path = applied_path()?;
+    match fs::read(&path) {
+        Ok(bytes) => Ok(Some(serde_json::from_slice::<Applied>(&bytes)?.fingerprint)),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("reading {}", path.display())),
+    }
+}
+
+/// The applied fingerprint, seeding the record on first run from the conf the
+/// service last started with. A missing record (fresh install, or an upgrade
+/// from the Python mixer) must not look like an unapplied edit: that would
+/// restart a working mic chain for nothing, possibly mid-call.
+pub fn applied_or_seed() -> Result<String> {
+    if let Some(applied) = applied_fingerprint()? {
+        return Ok(applied);
+    }
+    record_applied()?;
+    applied_fingerprint()?.context("applied mic record missing right after seeding it")
+}
+
+fn record_applied() -> Result<()> {
+    // ExecStartPre regenerates the file, so use its output rather than re-rendering saved effects.
+    let conf = fs::read_to_string(paths::mic_filter_chain()?)?;
+    let applied = Applied {
+        fingerprint: fingerprint(&conf),
+        applied_at: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
+    };
+    paths::atomic_write(&applied_path()?, &serde_json::to_vec(&applied)?)?;
+    Ok(())
+}
 
 /// Render from the saved input even when its device is absent. Prepare the remap
 /// separately so a missing HyperX never prevents publishing the configuration.
@@ -46,6 +101,9 @@ pub fn restart_service() -> Result<()> {
     let reset = command("systemctl", &["--user", "reset-failed", SERVICE_NAME], Duration::from_secs(2));
     command("systemctl", &["--user", "restart", SERVICE_NAME], Duration::from_secs(3))
         .context("failed to restart service")?;
+    if let Err(error) = record_applied() {
+        eprintln!("[sonar] recording applied mic configuration: {error:#}");
+    }
 
     // A cleanly stopped unit may have been unloaded before reset-failed ran.
     match reset {
@@ -164,5 +222,16 @@ impl Fade {
             set_source_volume(pct, PACTL_TIMEOUT)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fingerprint;
+
+    #[test]
+    fn fingerprint_matches_stable_fnv1a_vectors() {
+        assert_eq!(fingerprint(""), "cbf29ce484222325");
+        assert_eq!(fingerprint("hello"), "a430d84680aabd0b");
     }
 }

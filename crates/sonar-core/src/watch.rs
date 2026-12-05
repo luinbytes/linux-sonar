@@ -1,5 +1,5 @@
 use std::{
-    ffi::c_int,
+    ffi::{c_int, c_ulong},
     io::{BufRead, BufReader},
     os::unix::process::CommandExt,
     process::{Child, Command, Stdio},
@@ -25,6 +25,7 @@ const RETRY: Duration = Duration::from_millis(250);
 const LEASE: Duration = Duration::from_secs(30);
 
 unsafe extern "C" {
+    fn getppid() -> c_int;
     fn kill(pid: c_int, sig: c_int) -> c_int;
     fn prctl(option: c_int, ...) -> c_int;
 }
@@ -67,12 +68,16 @@ fn watch(send: SyncSender<GraphEvent>, stop: &AtomicBool) {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .process_group(0);
-        // If the app dies without running Drop (SIGTERM/SIGKILL, crash), the
-        // kernel still stops the watcher: PR_SET_PDEATHSIG(1) = SIGTERM(15).
-        // Survives stdbuf's exec into pactl. prctl is async-signal-safe.
+        // Arm parent-death SIGKILL before exec, then abort if we were already reparented.
+        let parent = std::process::id() as c_int;
         unsafe {
-            command.pre_exec(|| {
-                prctl(1, 15 as std::ffi::c_ulong);
+            command.pre_exec(move || {
+                if prctl(1, 9 as c_ulong, 0 as c_ulong, 0 as c_ulong, 0 as c_ulong) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if getppid() != parent {
+                    return Err(std::io::ErrorKind::Interrupted.into());
+                }
                 Ok(())
             });
         }

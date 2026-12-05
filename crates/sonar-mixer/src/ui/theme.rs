@@ -275,8 +275,9 @@ pub(super) fn watch(path: &Path, changed: impl Fn() + Send + 'static) -> notify:
         if let Ok(event) = event && (event.kind.is_modify() || event.kind.is_create() || event.kind.is_remove())
             && event.paths.iter().any(|path| target.starts_with(path)) { changed(); }
     })?;
-    if path.parent().is_some_and(Path::is_dir) {
-        // Watch the Omarchy tree so replacing its current theme is picked up.
+    if root.is_dir() {
+        // Watch the bounded Omarchy state root so a theme that appears or is
+        // replaced later is picked up; never a broader home directory.
         watcher.watch(root, RecursiveMode::Recursive)?;
     }
     Ok(watcher)

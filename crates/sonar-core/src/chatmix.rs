@@ -22,6 +22,8 @@ pub const CENTER: (u8, u8) = (100, 100);
 pub const NO_DEVICE_RETRY: Duration = Duration::from_secs(5);
 pub const HID_ERROR_RETRY: Duration = Duration::from_secs(3);
 const STATUS_INTERVAL: Duration = Duration::from_secs(2);
+const SINK_RETRY_SECS: [u64; 3] = [1, 2, 5];
+const MIX_CHANNELS: [Channel; 2] = [Channel::Game, Channel::Chat];
 
 /// Last headset dial report published by the daemon for the mixer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -89,49 +91,74 @@ impl Default for Base {
 impl Base {
     /// Read the stored base or return unity without inspecting or changing the live sinks.
     pub fn load() -> Result<Self> {
-        Ok(Self::load_from(&paths::chatmix_base()?)?.unwrap_or_default())
+        Ok(SavedBase::load(&paths::chatmix_base()?)?.levels())
     }
 
-    /// Read the stored base, or capture and persist both live sink levels if the file is missing.
+    /// Capture missing bases from the available sinks without persisting a guess for an absent one.
     pub fn load_or_bootstrap(ids: &NodeIds) -> Result<Self> {
         let path = paths::chatmix_base()?;
-        if let Some(base) = Self::load_from(&path)? {
-            return Ok(base);
+        let mut base = SavedBase::load(&path)?;
+        for channel in MIX_CHANNELS {
+            let slot = base.slot(channel);
+            if slot.is_none() && let Some(id) = ids.get(channel) {
+                *slot = Some(SavedBase::capture(&path, channel, id, false)?);
+            }
         }
-        let _lock = lock_config(&path)?;
-        if let Some(base) = Self::load_from(&path)? {
-            return Ok(base);
-        }
-        let base = Self::from_live(ids)?;
-        base.save_to(&path)?;
-        Ok(base)
+        Ok(base.levels())
     }
 
     /// Write the unattenuated levels atomically (backend spec §§3, 11).
     pub fn save(&self) -> Result<()> {
         let path = paths::chatmix_base()?;
         let _lock = lock_config(&path)?;
-        self.save_to(&path)
+        SavedBase { game: Some(self.game), chat: Some(self.chat) }.save(&path)
     }
+}
 
-    fn load_from(path: &Path) -> Result<Option<Self>> {
+#[derive(Default, Serialize, Deserialize)]
+struct SavedBase {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    game: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    chat: Option<f32>,
+}
+
+impl SavedBase {
+    fn load(path: &Path) -> Result<Self> {
         match fs::read(path) {
-            Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes).unwrap_or_default())),
-            Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+            Ok(bytes) => Ok(serde_json::from_slice(&bytes).unwrap_or_default()),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(Self::default()),
             Err(error) => Err(error).with_context(|| format!("reading {}", path.display())),
         }
     }
 
-    fn from_live(ids: &NodeIds) -> Result<Self> {
-        let volume = |channel| {
-            let id = ids.get(channel).with_context(|| format!("missing ChatMix sink: {channel:?}"))?;
-            pw::volume(id).map(|(volume, _)| volume)
-        };
-        Ok(Self { game: volume(Channel::Game)?, chat: volume(Channel::Chat)? })
+    fn levels(self) -> Base {
+        Base { game: self.game.unwrap_or(1.0), chat: self.chat.unwrap_or(1.0) }
     }
 
-    fn save_to(&self, path: &Path) -> Result<()> {
-        ensure!(self.game.is_finite() && self.chat.is_finite(), "ChatMix levels must be finite");
+    fn slot(&mut self, channel: Channel) -> &mut Option<f32> {
+        match channel {
+            Channel::Game => &mut self.game,
+            Channel::Chat => &mut self.chat,
+            _ => unreachable!(),
+        }
+    }
+
+    fn capture(path: &Path, channel: Channel, id: u32, refresh: bool) -> Result<f32> {
+        let _lock = lock_config(path)?;
+        let mut base = Self::load(path)?;
+        let slot = base.slot(channel);
+        if !refresh && let Some(volume) = *slot {
+            return Ok(volume);
+        }
+        let (volume, _) = pw::volume(id)?;
+        *slot = Some(volume);
+        base.save(path)?;
+        Ok(volume)
+    }
+
+    fn save(&self, path: &Path) -> Result<()> {
+        ensure!(self.game.into_iter().chain(self.chat).all(f32::is_finite), "ChatMix levels must be finite");
         paths::atomic_write(path, &serde_json::to_vec(self)?)
             .with_context(|| format!("writing {}", path.display()))
     }
@@ -144,24 +171,23 @@ pub fn update_base(channel: Channel, value: f32) -> Result<()> {
     }
     let path = paths::chatmix_base()?;
     let _lock = lock_config(&path)?;
-    let mut base = Base::load_from(&path)?.unwrap_or_default();
-    match channel {
-        Channel::Game => base.game = value,
-        Channel::Chat => base.chat = value,
-        _ => unreachable!(),
-    }
-    base.save_to(&path)
+    let mut base = SavedBase::load(&path)?;
+    *base.slot(channel) = Some(value);
+    base.save(&path)
 }
 
 /// Apply base × dial / 100 to the available Game and Chat sinks, preserving exact
 /// base values at center, and leaving mute unchanged (backend spec §3).
 pub fn apply(ids: &NodeIds, dial: (u8, u8), base: &Base) -> Result<()> {
-    let level = |base, raw| if dial == CENTER { base } else { base * f32::from(raw) / 100.0 };
     let game = ids.get(Channel::Game)
         .map_or(Ok(()), |id| pw::set_volume(id, level(base.game, dial.0)));
     let chat = ids.get(Channel::Chat)
         .map_or(Ok(()), |id| pw::set_volume(id, level(base.chat, dial.1)));
     game.and(chat)
+}
+
+fn level(base: f32, raw: u8) -> f32 {
+    if raw == 100 { base } else { base * f32::from(raw) / 100.0 }
 }
 
 /// The independently opened headset ChatMix interface (backend spec §3).
@@ -205,18 +231,61 @@ fn decode_dial(report: &[u8]) -> Option<(u8, u8)> {
     }
 }
 
-fn apply_report(ids: &NodeIds, last: Option<(u8, u8)>, dial: (u8, u8)) -> Result<()> {
-    let base = if last == Some(CENTER) && dial != CENTER {
-        // Only a known center-to-off-center transition makes live levels authoritative.
-        let path = paths::chatmix_base()?;
-        let _lock = lock_config(&path)?;
-        let base = Base::from_live(ids)?;
-        base.save_to(&path)?;
-        base
-    } else {
-        Base::load_or_bootstrap(ids)?
-    };
-    apply(ids, dial, &base)
+#[derive(Default)]
+struct Sink {
+    id: Option<u32>,
+    last: Option<(u8, u8)>,
+    failures: usize,
+    retry_at: Option<Instant>,
+    error: Option<String>,
+}
+
+impl Sink {
+    fn reset_retry(&mut self) {
+        self.failures = 0;
+        self.retry_at = None;
+        self.error = None;
+    }
+
+    fn reconcile(&mut self, channel: Channel, id: Option<u32>, position: (u8, u8), raw: u8) -> bool {
+        let replaced = id != self.id;
+        if replaced {
+            *self = Self { id, ..Self::default() };
+        }
+        let Some(id) = id else { return replaced };
+        if self.last == Some(position) || self.retry_at.is_some_and(|at| Instant::now() < at) {
+            return false;
+        }
+
+        let result = (|| {
+            let path = paths::chatmix_base()?;
+            let base = if self.last == Some(CENTER) && position != CENTER {
+                // Only a known center-to-off-center transition makes live levels authoritative.
+                SavedBase::capture(&path, channel, id, true)?
+            } else if let Some(base) = *SavedBase::load(&path)?.slot(channel) {
+                base
+            } else {
+                SavedBase::capture(&path, channel, id, false)?
+            };
+            // A failed write can have reached the sink. Retry from the persisted base,
+            // never from its potentially attenuated live level.
+            self.last = None;
+            pw::set_volume(id, level(base, raw))
+        })();
+        match result {
+            Ok(()) => {
+                self.last = Some(position);
+                self.reset_retry();
+            }
+            Err(error) => {
+                eprintln!("[sonar-daemon] ChatMix {channel:?} level: {error:#}");
+                self.error = Some(format!("{error:#}"));
+                self.retry_at = Some(Instant::now() + Duration::from_secs(SINK_RETRY_SECS[self.failures]));
+                self.failures = (self.failures + 1).min(SINK_RETRY_SECS.len() - 1);
+            }
+        }
+        true
+    }
 }
 
 /// Reconnect to the headset until stopped; reset transition tracking on reconnect, snapshot
@@ -243,33 +312,43 @@ pub fn run_hid_loop(
                 Ok(dial) => (dial, None),
                 Err(error) => (None, Some(format!("{error:#}"))),
             };
-            let mut last = None;
+            let mut sinks = [Sink::default(), Sink::default()];
+            let mut reported = None;
             let mut published = Instant::now();
             let mut changed = false;
             publish_dial(true, dial, error.clone());
             println!("[sonar-daemon] ChatMix HID connected");
             while !stop.load(Ordering::Relaxed) {
-                if let Some(position) = dial.filter(|position| Some(*position) != last) {
+                if let Some(position) = dial {
                     let ids = *ids.lock().unwrap_or_else(|poison| poison.into_inner());
-                    if ids.get(Channel::Game).is_some() && ids.get(Channel::Chat).is_some() {
-                        error = apply_report(&ids, last, position).err().map(|error| {
-                            eprintln!("[sonar-daemon] ChatMix levels: {error:#}");
-                            format!("{error:#}")
-                        });
-                        last = Some(position);
-                        changed = true;
+                    for ((sink, channel), raw) in
+                        sinks.iter_mut().zip(MIX_CHANNELS).zip([position.0, position.1])
+                    {
+                        changed |= sink.reconcile(channel, ids.get(channel), position, raw);
+                    }
+                    let available = sinks.iter().filter(|sink| sink.id.is_some());
+                    if reported != Some(position)
+                        && available.clone().next().is_some()
+                        && available.into_iter().all(|sink| sink.last == Some(position))
+                    {
+                        reported = Some(position);
                         on_dial(position.0, position.1);
                     }
                 }
                 if changed || published.elapsed() >= STATUS_INTERVAL {
-                    publish_dial(true, dial, error.clone());
+                    let sink_error = sinks.iter().find_map(|sink| sink.error.as_ref());
+                    publish_dial(true, dial, sink_error.or(error.as_ref()).cloned());
                     published = Instant::now();
                     changed = false;
                 }
                 if let Some(position) = device.read_dial(Duration::from_millis(100))? {
                     if dial != Some(position) {
                         dial = Some(position);
+                        reported = None;
                         error = None;
+                        for sink in &mut sinks {
+                            sink.reset_retry();
+                        }
                         changed = true;
                     }
                 }

@@ -40,13 +40,12 @@ pub struct WindowState {
     pub height: f32,
     pub chatmix_position: Option<f32>,
     pub restore_on_start: bool,
-    pub applied_mic_conf: Option<u64>,
 }
 
 impl Default for WindowState {
     fn default() -> Self {
         Self { page: Page::Mixer, routing: true, width: 960., height: 700., chatmix_position: None,
-            restore_on_start: true, applied_mic_conf: None }
+            restore_on_start: true }
     }
 }
 
@@ -86,7 +85,6 @@ pub enum LoadState { Loading, Ready, Failed(String) }
 pub enum ApplyState {
     Applied(Option<Instant>),
     Pending { changes: usize },
-    #[allow(dead_code)] // Kept for the footer's manual wait action.
     SpeechDetected,
     Applying(Instant),
     Failed(String),
@@ -121,7 +119,7 @@ enum Update {
     Snapshot(Box<Snapshot>), Theme(Tokens),
     Volume { index: usize, value: Option<f32>, rev: u64, result: Result<()> },
     Done { key: Key, rev: u64, label: &'static str, success: Option<String>, mic_edit: bool, result: Result<()> },
-    Apply(ApplyState), RecoveredMic(bool), Error(&'static str, String),
+    Apply(ApplyState), RecoveredMic, Error(&'static str, String),
 }
 
 struct Snapshot {
@@ -143,7 +141,7 @@ impl Snapshot {
         let volumes = std::array::from_fn(|i| graph.as_ref().ok()
             .and_then(|(ids, _)| node_at(ids, i)).and_then(|id| pw::volume(id).ok()));
         let base = match &graph {
-            Ok((ids, _)) if ids.get(Channel::Game).is_some() && ids.get(Channel::Chat).is_some() =>
+            Ok((ids, _)) if ids.get(Channel::Game).is_some() || ids.get(Channel::Chat).is_some() =>
                 Base::load_or_bootstrap(ids),
             _ => Base::load(),
         };
@@ -182,18 +180,9 @@ fn dial_is_connected(dial: Option<&chatmix::DialStatus>, daemon: Option<bool>) -
     daemon != Some(false) && dial.is_some_and(|dial| dial.connected && now.saturating_sub(dial.updated_at) <= 10)
 }
 
-// FNV-1a is stable across runs and Rust versions; this is a comparison, not authentication.
-fn fingerprint(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf29ce484222325u64, |hash, &byte| (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3))
-}
-
-fn generated_fingerprint() -> Result<u64> {
-    Ok(fingerprint(&fs::read(paths::mic_filter_chain()?)?))
-}
-
-fn desired_fingerprint(mic: &MicConfig) -> u64 {
+fn desired_fingerprint(mic: &MicConfig) -> String {
     let target = input::target_for_key(&mic.state.mic_input).unwrap_or(input::HYPERX_MONO_TARGET);
-    fingerprint(filter_chain::build_conf(&mic.effects, target).as_bytes())
+    service::fingerprint(&filter_chain::build_conf(&mic.effects, target))
 }
 
 fn index(channel: Option<Channel>) -> usize { channel.map_or(5, Channel::index) }
@@ -605,8 +594,8 @@ impl AppState {
         match update {
             Update::Theme(tokens) => tokens.install(cx),
             Update::Error(area, error) => self.error(area, Some(error), cx),
-            Update::RecoveredMic(pending) => {
-                if pending && self.apply == ApplyState::Applied(None) {
+            Update::RecoveredMic => {
+                if self.apply == ApplyState::Applied(None) {
                     self.apply = ApplyState::Pending { changes: 1 };
                 }
             }
@@ -770,7 +759,7 @@ fn preset_effects(mic: &MicConfig, name: &str) -> Result<Option<Effects>> {
 
 struct Vad {
     cancel: Arc<AtomicBool>,
-    thread: Option<JoinHandle<Result<()>>>,
+    thread: Option<JoinHandle<Result<QuietOutcome>>>,
 }
 
 impl Drop for Vad {
@@ -779,6 +768,9 @@ impl Drop for Vad {
         if let Some(thread) = self.thread.take() { let _ = thread.join(); }
     }
 }
+
+#[derive(Debug, PartialEq, Eq)]
+enum QuietOutcome { Quiet, TimedOut }
 
 struct QuietGate {
     threshold: f64,
@@ -792,18 +784,23 @@ impl QuietGate {
             quiet: Duration::ZERO, required: SILENCE }
     }
 
-    fn observe(&mut self, mean_square: f64) -> bool {
+    fn observe(&mut self, mean_square: f64) {
         if mean_square >= self.threshold {
             self.quiet = Duration::ZERO;
             self.required = SILENCE + ACTIVITY_HOLD;
         } else {
             self.quiet += ACTIVITY_WINDOW;
         }
-        self.quiet >= self.required
+    }
+
+    fn outcome(&self, remaining: Duration) -> Option<QuietOutcome> {
+        if remaining.is_zero() { Some(QuietOutcome::TimedOut) }
+        else if self.quiet >= self.required { Some(QuietOutcome::Quiet) }
+        else { None }
     }
 }
 
-fn wait_for_quiet(target: &str, deadline: Instant, cancel: &AtomicBool) -> Result<()> {
+fn wait_for_quiet(target: &str, deadline: Instant, cancel: &AtomicBool) -> Result<QuietOutcome> {
     const RATE: usize = 24_000;
     const SAMPLES: usize = RATE * ACTIVITY_WINDOW.as_millis() as usize / 1000;
     let mut gate = QuietGate::new();
@@ -817,7 +814,7 @@ fn wait_for_quiet(target: &str, deadline: Instant, cancel: &AtomicBool) -> Resul
         let mut filled = 0;
         while !cancel.load(Ordering::Relaxed) {
             let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() { break; }
+            if let Some(outcome) = gate.outcome(remaining) { return Ok(outcome); }
             reader.set_read_timeout(Some(remaining.min(WRITE)))?;
             match reader.read(&mut buf[filled..]) {
                 Ok(0) => bail!("Mic activity capture ended"),
@@ -832,9 +829,9 @@ fn wait_for_quiet(target: &str, deadline: Instant, cancel: &AtomicBool) -> Resul
                 let sample = i32::from(i16::from_le_bytes([word[0], word[1]]));
                 (sample * sample) as u64
             }).sum();
-            if gate.observe(sum as f64 / SAMPLES as f64) { break; }
+            gate.observe(sum as f64 / SAMPLES as f64);
         }
-        Ok(())
+        bail!("Mic activity capture cancelled")
     })();
     let _ = child.kill();
     child.wait().context("reap mic activity capture")?;
@@ -854,7 +851,7 @@ impl WorkNotice {
 }
 
 struct MicService {
-    operation: JoinHandle<Result<u64>>,
+    operation: JoinHandle<Result<()>>,
     notice: Option<WorkNotice>,
 }
 
@@ -981,17 +978,19 @@ impl Worker {
         if self.refresh <= now {
             let snapshot = Snapshot::read(self.daemon, self.filter.unwrap_or(false));
             if self.recover_mic && self.mic_service.is_none() && let Ok(mic) = &snapshot.mic {
-                let desired = desired_fingerprint(mic);
-                let mut applied = self.window.applied_mic_conf;
-                if applied.is_none() && self.filter == Some(true) {
-                    applied = generated_fingerprint().ok();
-                    self.window.applied_mic_conf = applied;
-                    self.save_window = Some(now);
-                }
-                // Wait for the initial health probe when migrating old window state.
-                if applied.is_some() || !self.checking_services {
+                if self.apply.is_some() || self.save_effects.is_some() {
                     self.recover_mic = false;
-                    self.send(Update::RecoveredMic(applied != Some(desired)));
+                } else {
+                    match service::applied_or_seed() {
+                        Ok(applied) => {
+                            self.recover_mic = false;
+                            if applied != desired_fingerprint(mic) {
+                                self.schedule_apply(Instant::now() + APPLY, false);
+                                self.send(Update::RecoveredMic);
+                            }
+                        }
+                        Err(error) => self.send(Update::Error("Couldn't read applied mic settings", format!("{error:#}"))),
+                    }
                 }
             }
             self.send(Update::Snapshot(Box::new(snapshot)));
@@ -1014,9 +1013,7 @@ impl Worker {
                 self.mix = Some(request);
             }
             Request::Window(state) => {
-                // The worker owns the acknowledgments, including changes made during shutdown.
-                self.window = WindowState { applied_mic_conf: self.window.applied_mic_conf,
-                    chatmix_position: self.window.chatmix_position, ..state };
+                self.window = WindowState { chatmix_position: self.window.chatmix_position, ..state };
                 self.save_window = Some(now + EFFECT_SAVE);
             }
             Request::Effect { edit, rev, label, success } => {
@@ -1094,9 +1091,8 @@ impl Worker {
                 let notice = WorkNotice { key: Key::ChatMix, rev, label: "Couldn't set balance",
                     success: restore.then(|| "Mix restored".into()) };
                 let allowed = (|| -> Result<()> {
-                    // A fresh heartbeat can be newer than our last service probe.
-                    if restore && (self.daemon.is_none()
-                        || dial_is_connected(chatmix::read_dial_status()?.as_ref(), None)) {
+                    if restore && self.daemon != Some(false)
+                        && (self.daemon.is_none() || dial_is_connected(chatmix::read_dial_status()?.as_ref(), self.daemon)) {
                         bail!("Hardware dial owns the balance");
                     }
                     Ok(())
@@ -1175,9 +1171,14 @@ impl Worker {
                 let Some(thread) = &vad.thread else { return };
                 if !thread.is_finished() { return; }
                 let result = vad.thread.take().unwrap().join().unwrap_or_else(|_| Err(anyhow::anyhow!("Mic activity capture stopped")));
-                if let Err(error) = result {
+                let state = match result {
+                    Ok(QuietOutcome::Quiet) => None,
+                    Ok(QuietOutcome::TimedOut) => Some(ApplyState::SpeechDetected),
+                    Err(error) => Some(ApplyState::Failed(format!("{error:#}"))),
+                };
+                if let Some(state) = state {
                     self.apply = None;
-                    self.send(Update::Apply(ApplyState::Failed(format!("{error:#}"))));
+                    self.send(Update::Apply(state));
                     return;
                 }
             } else {
@@ -1191,7 +1192,7 @@ impl Worker {
                 };
                 let cancel = Arc::new(AtomicBool::new(false));
                 let stop = cancel.clone();
-                let deadline = job.due + SPEECH_TIMEOUT;
+                let deadline = Instant::now() + SPEECH_TIMEOUT;
                 job.vad = Some(Vad { cancel, thread: Some(thread::spawn(move || wait_for_quiet(target, deadline, &stop))) });
                 return;
             }
@@ -1202,25 +1203,21 @@ impl Worker {
     }
 
     fn start_mic_service(&mut self, work: impl FnOnce() -> Result<()> + Send + 'static, notice: Option<WorkNotice>) {
-        let operation = thread::spawn(move || work().and_then(|()| generated_fingerprint()));
+        let operation = thread::spawn(work);
         self.mic_service = Some(MicService { operation, notice });
     }
 
     fn finish_mic_service(&mut self) {
         let Some(MicService { operation, notice }) = self.mic_service.take() else { return };
         let result = operation.join().unwrap_or_else(|_| Err(anyhow::anyhow!("Mic service worker stopped")));
-        if let Ok(hash) = result.as_ref() {
-            self.window.applied_mic_conf = Some(*hash);
-            self.recover_mic = false;
-            self.persist_window();
-        }
+        if result.is_ok() { self.recover_mic = false; }
         if self.apply.is_none() && self.effects.is_empty() {
             self.send(Update::Apply(match &result {
                 Ok(_) => ApplyState::Applied(Some(Instant::now())),
                 Err(error) => ApplyState::Failed(format!("{error:#}")),
             }));
         }
-        if let Some(notice) = notice { self.send(notice.done(result.map(|_| ()), false)); }
+        if let Some(notice) = notice { self.send(notice.done(result, false)); }
         self.refresh = Instant::now();
         self.check_services = self.refresh;
     }
@@ -1228,15 +1225,29 @@ impl Worker {
 
 #[cfg(test)]
 mod tests {
-    use super::QuietGate;
+    use super::{ACTIVITY_WINDOW, QuietGate, QuietOutcome, SPEECH_TIMEOUT};
 
     #[test]
     fn steady_loud_audio_and_short_gaps_never_open_the_quiet_gate() {
         let mut gate = QuietGate::new();
-        for _ in 0..10 { assert!(!gate.observe(600_f64.powi(2))); } // About -34.7 dBFS.
-        for _ in 0..4 { assert!(!gate.observe(0.)); }
-        assert!(!gate.observe(600_f64.powi(2)));
-        for _ in 0..4 { assert!(!gate.observe(570_f64.powi(2))); } // About -35.2 dBFS.
-        assert!(gate.observe(570_f64.powi(2)));
+        let mut remaining = SPEECH_TIMEOUT;
+        while remaining >= ACTIVITY_WINDOW {
+            gate.observe(600_f64.powi(2)); // About -34.7 dBFS.
+            remaining -= ACTIVITY_WINDOW;
+            if !remaining.is_zero() { assert_eq!(gate.outcome(remaining), None); }
+        }
+        assert_eq!(gate.outcome(remaining), Some(QuietOutcome::TimedOut));
+
+        for _ in 0..4 {
+            gate.observe(0.);
+            assert_eq!(gate.outcome(ACTIVITY_WINDOW), None);
+        }
+        gate.observe(600_f64.powi(2));
+        for _ in 0..4 {
+            gate.observe(570_f64.powi(2)); // About -35.2 dBFS.
+            assert_eq!(gate.outcome(ACTIVITY_WINDOW), None);
+        }
+        gate.observe(570_f64.powi(2));
+        assert_eq!(gate.outcome(ACTIVITY_WINDOW), Some(QuietOutcome::Quiet));
     }
 }

@@ -466,7 +466,7 @@ impl MicView {
                 format!("{changes} {} waiting. Applies when you stop speaking.", if *changes == 1 { "change" } else { "changes" }),
                 t.text.secondary, None, Some(apply_button(&self.state, "Apply now")), None),
             ApplyState::SpeechDetected => (
-                "Speech detected. Apply now (mic cuts out for about 1 s) or keep waiting.".into(), t.text.secondary, None,
+                "No quiet interval detected. Apply now (mic cuts out for about 1 s) or keep waiting.".into(), t.text.secondary, None,
                 Some(apply_button(&self.state, "Apply now")), Some(state_button(&self.state,
                     "mic-keep-waiting", "Keep waiting", ButtonKind::Ghost, AppState::keep_waiting))),
             ApplyState::Applying(since) => ("Applying. Mic is back in about 1 s.".into(), t.text.secondary,
