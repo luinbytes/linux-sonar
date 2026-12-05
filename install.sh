@@ -1,8 +1,5 @@
 #!/usr/bin/env bash
-# linux-sonar installer — copies the project files into your user config
-# directories, reloads PipeWire/WirePlumber, and enables the systemd services.
-#
-# Safe to re-run: every step is idempotent.
+# Build and install linux-sonar, its user configs, and its systemd services.
 
 set -euo pipefail
 
@@ -11,28 +8,57 @@ REPO_DIR="$(cd "$(dirname "$0")" && pwd)"
 say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m!!\033[0m %s\n' "$*" >&2; }
 
+build_flags=()
+case "$#:${1:-}" in
+    0:) ;;
+    1:--headless) build_flags+=(--no-default-features) ;;
+    *) warn "Usage: $0 [--headless]"; exit 2 ;;
+esac
+
+if ! command -v cargo >/dev/null; then
+    warn "Cargo is required. Install Rust 1.100 or newer first."
+    exit 1
+fi
+
+cd "$REPO_DIR"
+say "Building sonar-mixer"
+cargo build --release --locked -p sonar-mixer "${build_flags[@]}"
+target_dir="${CARGO_TARGET_DIR:-$REPO_DIR/target}"
+
+audio_config_changed=false
+install_audio_config() {
+    if ! cmp -s "$1" "$2"; then
+        audio_config_changed=true
+    fi
+    install -m 644 "$1" "$2"
+}
+
 # ── 1. Main binary ──────────────────────────────────────────────────────
 say "Installing sonar-mixer to ~/.local/bin/"
 mkdir -p "$HOME/.local/bin"
-install -m 755 "$REPO_DIR/bin/sonar-mixer" "$HOME/.local/bin/sonar-mixer"
+install -m 755 "$target_dir/release/sonar-mixer" "$HOME/.local/bin/sonar-mixer"
 
 # ── 2. PipeWire virtual sinks ───────────────────────────────────────────
 say "Installing PipeWire virtual sink config"
 mkdir -p "$HOME/.config/pipewire/pipewire.conf.d"
-install -m 644 "$REPO_DIR/config/pipewire/10-sonar-sinks.conf" \
+install_audio_config "$REPO_DIR/config/pipewire/10-sonar-sinks.conf" \
     "$HOME/.config/pipewire/pipewire.conf.d/10-sonar-sinks.conf"
 
 # These creation-time targets must be set by Pulse before WirePlumber links them.
 say "Installing PipeWire-Pulse stream routing config"
 mkdir -p "$HOME/.config/pipewire/pipewire-pulse.conf.d"
-install -m 644 "$REPO_DIR/config/pipewire/60-sonar-stream-routing.conf" \
+install_audio_config "$REPO_DIR/config/pipewire/60-sonar-stream-routing.conf" \
     "$HOME/.config/pipewire/pipewire-pulse.conf.d/60-sonar-routing.conf"
 
 # ── 3. WirePlumber default routing ──────────────────────────────────────
 say "Installing WirePlumber routing config"
 mkdir -p "$HOME/.config/wireplumber/wireplumber.conf.d"
-install -m 644 "$REPO_DIR/config/wireplumber/50-sonar-routing.conf" \
+install_audio_config "$REPO_DIR/config/wireplumber/50-sonar-routing.conf" \
     "$HOME/.config/wireplumber/wireplumber.conf.d/50-sonar-routing.conf"
+
+if [[ "$audio_config_changed" == true ]]; then
+    warn "Audio config changed. Restart PipeWire, PipeWire-Pulse and WirePlumber, or log out and back in, to apply it."
+fi
 
 # ── 4. systemd user units ───────────────────────────────────────────────
 say "Installing systemd user services"
@@ -52,20 +78,17 @@ else
     warn "Waybar not detected — skipping waybar scripts. Copy them manually from waybar/ if you use a different bar."
 fi
 
-# ── 6. Reload PipeWire stack to pick up the new sinks/routing ───────────
-say "Restarting PipeWire stack (this briefly cuts audio)"
-systemctl --user restart wireplumber.service pipewire.service pipewire-pulse.service
-
-# Give PipeWire a moment to spin the new filter-chain sinks
-sleep 1
-
-# ── 7. Generate initial mic filter-chain config ─────────────────────────
+# ── 6. Generate initial mic filter-chain config ─────────────────────────
 say "Generating initial mic filter-chain config"
 "$HOME/.local/bin/sonar-mixer" --write-mic-config
 
-# ── 8. Enable and start services ────────────────────────────────────────
+# ── 7. Enable and start services ────────────────────────────────────────
 say "Enabling systemd services"
 systemctl --user daemon-reload
+if systemctl --user is-active --quiet sonar-daemon.service; then
+    say "Restarting sonar-daemon.service"
+    systemctl --user restart sonar-daemon.service
+fi
 systemctl --user enable --now sonar-daemon.service
 systemctl --user enable --now sonar-mic-filterchain.service
 
@@ -73,7 +96,11 @@ say "Done."
 cat <<EOF
 
   Next steps:
-    • Run 'sonar-mixer' to open the GUI.
+EOF
+if [[ ${#build_flags[@]} -eq 0 ]]; then
+    printf "    • Run 'sonar-mixer' to open the GUI.\n"
+fi
+cat <<EOF
     • If you're NOT using a SteelSeries Arctis Nova 7, edit:
         ~/.config/pipewire/pipewire.conf.d/10-sonar-sinks.conf
       and replace the 'target.object' lines with your own ALSA output node

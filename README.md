@@ -1,6 +1,6 @@
 # linux-sonar
 
-SteelSeries Sonar for Linux. Per-app audio routing, ChatMix balance, and mic effects on PipeWire + WirePlumber with a GTK4/libadwaita GUI.
+SteelSeries Sonar for Linux. Per-app audio routing, ChatMix balance, and mic effects on PipeWire + WirePlumber. Written in Rust with a GPUI desktop mixer.
 
 Built for the Arctis Nova 7 on Arch. Works with any PipeWire stereo output sink, just point the virtual channels at your `alsa_output.*` node.
 
@@ -14,7 +14,7 @@ ChatMix slider maps to Game/Chat balance. Supports the Arctis Nova 7 hardware Ch
 
 Mic effects chain: RNNoise (LADSPA) > Gate > 8-band EQ > Compressor > Limiter. Runs as its own PipeWire filter-chain subprocess. Parameter changes debounce for 600 ms, then fade out, restart, fade back in. No clicks on the other end. Optional live auto-tune watches mic levels during silence and nudges gate threshold, compressor makeup, and RNNoise strength toward sane defaults.
 
-Waybar integration included. Single-file Python app, ~3500 lines, no build step.
+Waybar integration included.
 
 ## Architecture
 
@@ -33,7 +33,7 @@ Waybar integration included. Single-file Python app, ~3500 lines, no build step.
     ▲  pactl move-sink-input   ▲  wpctl set-volume / set-mute
     │                          │
     └──────────── sonar-mixer ─┘
-                 (GUI + --daemon)
+                (Rust binary: GUI + daemon)
                        │
                        ├─► reads routing.json, enforces per-app routing
                        ├─► reads ChatMix HID wheel, applies to Game/Chat
@@ -50,14 +50,16 @@ Mic path: raw mic feeds `sonar-mic-filterchain.service`, an isolated PipeWire su
 ## Dependencies
 
 Arch packages (translate for your distro):
+- Build: Rust 1.100 or newer (`rust`) and `base-devel` for native build tools.
 
+At runtime:
 - `pipewire`, `pipewire-pulse`, `wireplumber`
-- `python`, `python-gobject`, `gtk4`, `libadwaita`
+- `libpulse` (for `pactl` and `parec`)
 - `calf` (gate, EQ, compressor, limiter)
 - `rnnoise-ladspa` ([librnnoise_ladspa.so](https://github.com/werman/noise-suppression-for-voice))
-- `libpulse` (for `pactl` and `parec`)
-- `python-hid` (optional, ChatMix wheel only)
-- `waybar` (optional, status bar integration)
+- ChatMix wheel: `hidapi` and access to the headset's `/dev/hidraw*` device
+- GUI: `wayland`, `vulkan-icd-loader` and a working Vulkan driver
+- Optional Waybar widgets: `waybar` and `python`
 
 ## Install
 
@@ -67,24 +69,34 @@ cd linux-sonar
 ./install.sh
 ```
 
-The installer copies `bin/sonar-mixer` to `~/.local/bin/`, drops PipeWire and WirePlumber configs, installs systemd user units, copies waybar scripts if `~/.config/waybar/` exists, restarts pipewire, generates the mic filter-chain config, and enables the daemon + mic services.
+The installer runs `cargo build --release --locked -p sonar-mixer` and installs the binary in `~/.local/bin/`. It installs the PipeWire and WirePlumber configs, copies the Waybar scripts if `~/.config/waybar/` exists, generates the mic config, and enables the systemd user services. If the Sonar daemon is already running, it restarts it to pick up the new binary.
 
-After install, run `sonar-mixer` to open the GUI.
+If the audio config changed, restart PipeWire, PipeWire-Pulse and WirePlumber, or log out and back in. The installer doesn't restart the audio stack.
+
+Run `./install.sh --headless` for the daemon and CLI only. This builds with `--no-default-features`, leaving out the GUI.
 
 Make sure `~/.local/bin` is in your `PATH`.
 
 ## Usage
 
-**GUI**: `sonar-mixer`. Five channel strips with volume and mute, a ChatMix slider, a collapsible mic effects panel, and a live per-app routing panel at the bottom.
+Run `sonar-mixer` with no arguments to open the GUI. The **Mixer** tab has five channel strips with volume and mute controls, a ChatMix slider for Game/Chat balance, and a routing panel for sending apps to channels. Use the **Mic** tab to choose the input and adjust effects.
 
-**CLI**:
+### Keyboard
 
-| Flag                       | What it does |
-| -------------------------- | ------------ |
-| `sonar-mixer`              | Launch the GUI |
-| `sonar-mixer --daemon`     | Headless routing + ChatMix + auto-tune daemon |
-| `sonar-mixer --write-mic-config` | Regenerate mic filter-chain config from mic-effects.json |
-| `sonar-mixer --set-mic-input <key>` | Switch raw mic input source |
+- Ctrl+R: Refresh
+- Ctrl+S: Save preset
+- Escape: Close popovers
+
+### CLI
+
+| Flag | What it does |
+| ---- | ------------ |
+| `--daemon` | Run per-app routing, hardware ChatMix, and mic auto-tune |
+| `--route <node-id> <Channel>` | Route a stream to Game, Chat, Media, AUX, or VoiceChat |
+| `--set-mic-input <hyperx\|hyperx_mono\|arctis>` | Switch the raw mic input |
+| `--write-mic-config` | Regenerate the PipeWire mic filter-chain config |
+
+Exit codes: `0` for success, `1` for a runtime failure, `2` for a usage error.
 
 **Config files** (`~/.config/sonar-mixer/`):
 
@@ -118,9 +130,9 @@ Three places reference the Arctis Nova 7. To use a different headset or DAC:
 
 **2. Suspend-timeout rule.** Open `~/.config/wireplumber/wireplumber.conf.d/50-sonar-routing.conf` and replace the `node.name` match. Delete the rule entirely if suspend-pops aren't a problem.
 
-**3. ChatMix wheel.** If your headset has no ChatMix HID, the daemon logs an error and continues fine. Use the on-screen slider instead. To add support for a different HID protocol, patch `_chatmix_daemon_thread` in `bin/sonar-mixer`. Patches welcome.
+**3. ChatMix wheel.** If your headset has no ChatMix HID, use the on-screen slider. To add support for a different HID protocol, see `crates/sonar-core/src/chatmix.rs`. Patches welcome.
 
-**Mic input** auto-discovers via `_MIC_INPUT_TARGETS` at the top of `bin/sonar-mixer`. Add your ALSA source name there.
+**Mic input.** The source mappings live in `crates/sonar-core/src/mic/input.rs`. Add your ALSA source name there.
 
 ## Troubleshooting
 
@@ -131,6 +143,13 @@ Three places reference the Arctis Nova 7. To use a different headset or DAC:
 **Mic effects click on parameter change.** The subprocess is crashing on restart. Check `journalctl --user -u sonar-mic-filterchain` for a SIGSEGV. Usually a Calf plugin compatibility issue with your PipeWire version.
 
 **EasyEffects breaks routing.** Its output pipeline intercepts every stream globally and bypasses per-channel routing. Disable the EasyEffects output pipeline. Its input pipeline is fine, though redundant with the RNNoise chain here.
+
+## Development
+
+```sh
+cargo test -p sonar-core
+cargo run -p sonar-mixer
+```
 
 ## License
 
