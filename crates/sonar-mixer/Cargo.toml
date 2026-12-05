@@ -1,0 +1,14 @@
+[package]
+name = "sonar-mixer"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+default = ["gui"]
+gui = ["dep:gpui-kit"]
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+gpui-kit = { workspace = true, optional = true }
+sonar-core.workspace = true
