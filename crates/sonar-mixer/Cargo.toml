@@ -1,0 +1,18 @@
+[package]
+name = "sonar-mixer"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+default = ["gui"]
+gui = ["dep:gpui-kit", "dep:notify", "dep:serde", "dep:serde_json", "dep:toml"]
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+gpui-kit = { workspace = true, optional = true }
+notify = { version = "9.0.0", optional = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+sonar-core.workspace = true
+toml = { version = "1.2.3", optional = true }
