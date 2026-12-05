@@ -38,6 +38,11 @@ say "Installing sonar-mixer to ~/.local/bin/"
 mkdir -p "$HOME/.local/bin"
 install -m 755 "$target_dir/release/sonar-mixer" "$HOME/.local/bin/sonar-mixer"
 
+# Keystroke cues played when the mic input switches (CC0, see CREDITS).
+say "Installing mic switch sounds to ~/.local/share/sonar-mixer/sounds/"
+mkdir -p "$HOME/.local/share/sonar-mixer/sounds"
+install -m 644 "$REPO_DIR"/assets/sounds/* "$HOME/.local/share/sonar-mixer/sounds/"
+
 # ── 2. PipeWire virtual sinks ───────────────────────────────────────────
 say "Installing PipeWire virtual sink config"
 mkdir -p "$HOME/.config/pipewire/pipewire.conf.d"

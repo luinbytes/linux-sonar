@@ -43,6 +43,11 @@ pub fn live_status() -> io::Result<PathBuf> {
     Ok(home_dir()?.join(".cache/sonar-mixer/live-status.json"))
 }
 
+/// Installed keystroke cues played when the mic input switches (install.sh copies assets/sounds here).
+pub fn sounds_dir() -> io::Result<PathBuf> {
+    Ok(home_dir()?.join(".local/share/sonar-mixer/sounds"))
+}
+
 /// Publish a complete file with a same-directory rename (backend spec §11).
 /// Callers doing read-modify-write must separately serialize that transaction.
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {

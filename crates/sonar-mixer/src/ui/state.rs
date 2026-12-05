@@ -413,7 +413,11 @@ impl AppState {
         self.apply = ApplyState::Applying(Instant::now());
         self.toast(Toast::info("Switching input. Mic is back in about 1 s."), cx);
         let key = key.to_owned();
-        self.work(Key::Mic, "Couldn't switch mic input", None, false, move || input::set_mic_input(&key), cx);
+        self.work(Key::Mic, "Couldn't switch mic input", None, false, move || {
+            input::set_mic_input(&key)?;
+            input::play_switch_cue(&key);
+            Ok(())
+        }, cx);
     }
 
     pub fn set_default_mic(&mut self, enabled: bool, cx: &mut Context<Self>) {

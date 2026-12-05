@@ -103,3 +103,22 @@ pub fn set_mic_input(key: &str) -> Result<()> {
     // Sonar_Mic lingers in the graph so connected clients can survive the restart.
     service::restart_service()
 }
+
+/// Play the soft keystroke cue for `key` into Sonar_Chat (the headset), so you
+/// hear which mic is now live. The headset gets the deeper take. Skipped when
+/// Chat is muted or the sound isn't installed; never fails the switch itself.
+pub fn play_switch_cue(key: &str) {
+    let name = if key == "arctis" { "mic-arctis.wav" } else { "mic-hyperx.wav" };
+    let Ok(path) = crate::paths::sounds_dir().map(|dir| dir.join(name)) else { return };
+    if !path.exists() { return; }
+    let muted = command("pactl", &["get-sink-mute", "Sonar_Chat"], PACTL_TIMEOUT)
+        .map(|out| !out.to_lowercase().contains("no"))
+        .unwrap_or(true);
+    if muted { return; }
+    let _ = std::process::Command::new("paplay")
+        .arg("--device=Sonar_Chat")
+        .arg(&path)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+}

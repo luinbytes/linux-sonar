@@ -32,7 +32,7 @@ pub fn run() -> anyhow::Result<()> {
             KeyBinding::new("?", ShowShortcuts, Some("Sonar && !Input")),
             KeyBinding::new("f1", ShowShortcuts, Some("Sonar && !Input")),
             KeyBinding::new("escape", Dismiss, Some("Sonar")),
-            KeyBinding::new("ctrl-s", SavePreset, Some("SonarMic && !Input")),
+            KeyBinding::new("ctrl-s", SavePreset, Some("Sonar && !Input")),
         ]);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::centered(None, size(px(window.width), px(window.height)), cx)),
@@ -236,6 +236,10 @@ impl Render for Root {
             .on_action(cx.listener(|this, _: &ShowShortcuts, _, cx| { this.shortcuts = !this.shortcuts; cx.notify(); }))
             .on_action(cx.listener(|this, _: &Dismiss, _, cx| {
                 if this.shortcuts { this.shortcuts = false; cx.notify(); }
+            }))
+            // Ctrl+S anywhere on the Mic page opens save-as, even with focus on the tabs.
+            .on_action(cx.listener(|this, _: &SavePreset, window, cx| {
+                if this.state.read(cx).window.page == Page::Mic { this.mic.update(cx, |mic, cx| mic.open_save(window, cx)); }
             }))
             .child(header).child(body).child(status)
             .child(div().absolute().left(px(16.)).top(px(40.)).child(self.shortcut_sheet(cx)))
